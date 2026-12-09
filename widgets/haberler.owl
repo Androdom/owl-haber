@@ -1,0 +1,663 @@
+app "Haberler" {
+  meta { owl: 24 }
+  requires { pacman: ["python", "util-linux"] }
+  edge: true
+  icon: """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
+    <rect width="256" height="256" rx="56" fill="#1F2A44"/>
+    <rect x="58" y="62" width="150" height="148" rx="16" fill="#0F172A" fill-opacity="0.45"/>
+    <rect x="48" y="50" width="150" height="148" rx="16" fill="#F2EEE3"/>
+    <path d="M198 86h14a12 12 0 0 1 12 12v84a16 16 0 0 1-16 16h-10z" fill="#C9C2AE"/>
+    <rect x="66" y="70" width="114" height="22" rx="6" fill="#E5484D"/>
+    <rect x="66" y="106" width="50" height="44" rx="6" fill="#3B82F6"/>
+    <path d="M128 110h52M128 128h52M128 146h38M66 168h114" stroke="#8C8572" stroke-width="9" stroke-linecap="round"/>
+    <circle cx="196" cy="62" r="22" fill="#E5484D"/>
+    <circle cx="196" cy="62" r="9" fill="#FFF4F4"/>
+  </svg>"""
+
+  // haber-topla (~/.local/bin) yazar; haber kutusu (haber-nabzi.owl) arka planda çalıştırır
+  source data = file("~/.cache/haber/news.json") json
+  source ayar = file("~/.cache/haber/ayar.json") json
+  source now = clock every 1m
+
+  state view = "bulten"      // bulten, son, tumu
+  state region = "hepsi"     // hepsi, tr, dunya
+  state cat = "hepsi"
+  state open = null          // açık haberin kimliği
+  state busy = false
+  state out = null
+  state settings = false
+  state limit = 60
+  state src = null           // tek kaynağın haberleri
+  state sirala = "zaman"     // zaman, onem
+  state q = ""               // arama
+  state arama = false
+  state takipTab = "takip"   // takip, kayit
+  state okundu = [] persist  // açılmış haberlerin kimlikleri
+  state kayitli = [] persist // kaydedilen haberler (süresi dolsa da kalır)
+  state yeniTur = "genel"    // elle eklenecek kaynağın türü
+  state kOut = null          // haber-kaynak çıktısı
+  state kBusy = false
+  state yeniKatAd = ""
+  state sJump = -1           // ayarlar listesinin atlayacağı bölüm
+  state railIdx = -1
+  state railY = 0
+  state railOn = false
+  state dragging = ""        // sürüklenen haberin kimliği
+  state dragX = 0
+
+  let cats = data.cats ?? {}
+  let ust = {gundem: "GÜNDEM", dunya: "DÜNYA", ekonomi: "EKONOMİ", spor: "SPOR", bilim: "BİLİM-TEKNOLOJİ", saglik: "SAĞLIK", kultur: "KÜLTÜR-SANAT"}
+  let anaKat = ["gundem", "dunya", "ekonomi", "spor", "bilim", "saglik", "kultur"]
+  let myCats = data.mycats ?? []
+  let catKeys = anaKat + myCats
+  let kategoriler = ayar.kategoriler ?? []
+  let stories = data.stories ?? []
+  let byId = groupBy(stories, s => s.id)
+  let inRegion = stories.filter(s => region == "hepsi" || s.region == region)
+  let breaking = inRegion.filter(s => s.breaking || (s.gen ?? s.n) >= 3).sortBy(s => sirala == "onem" ? -(s.score ?? 0) : -s.time)
+  let listed = inRegion.filter(s => cat == "hepsi" || s.cat == cat || contains(s.ek ?? [], cat))
+  let story = open == null ? null : first(get(byId, open, [])) ?? first(kayitli.filter(k => k.id == open))
+  let gelismeler = story == null || story.topic == null ? [] : stories.filter(s => s.topic == story.topic && s.id != story.id).sortBy(s => -s.time)
+  let saved = story != null && any(kayitli, k => k.id == story.id)
+  let m = data.morning ?? {}
+  let topStories = (m.top ?? []).map(i => first(get(byId, i, []))).filter(s => s != null && (region == "hepsi" || s.region == region))
+  let sabah = ayar.sabah ?? "07:30"
+  let sik = ayar.aralik ?? 30
+  let bildirim = ayar.bildirim ?? true
+  let stil = ayar.gorunum ?? "kart"   // kart, kompakt, manset, izgara
+  let kapali = ayar.kapali ?? []
+  let srcList = (data.sources ?? []).filter(x => x.name != null)
+  let ozel = ayar.ozel ?? []
+  let kSonuc = kOut == null ? null : parseJson(kOut)
+  // Dil: ayar.dil "oto" (telefon Türkçeyse Türkçe, değilse İngilizce), "tr" ya da "en"
+  let dil = ayar.dil ?? "oto"
+  let tr = (dil == "oto" ? (lang() == "tr" ? "tr" : "en") : dil) == "tr"
+  let turler = tr ? [["genel", "Genel haber"], ["bilim", "Teknoloji"], ["ekonomi", "Ekonomi"], ["spor", "Spor"]] : [["genel", "General news"], ["bilim", "Technology"], ["ekonomi", "Business"], ["spor", "Sports"]]
+  let turSec = turler + kategoriler.map(k => [k.key, k.ad])
+  let stiller = tr ? [["kart", "Kart"], ["kompakt", "Kompakt"], ["manset", "Manşet"], ["izgara", "Izgara"]] : [["kart", "Card"], ["kompakt", "Compact"], ["manset", "Headline"], ["izgara", "Grid"]]
+  // [anahtar, başlık, raydaki kısa ad]
+  let bolumler = tr ? [["gosterim", "Gösterim", "Görünüm"], ["dil", "Dil", "Dil"], ["sabah", "Sabah bülteni", "Sabah"], ["bildirim", "Gün içi gelişmeler", "Bildirim"], ["kaynak", "Kaynaklar", "Kaynak"], ["ozel", "Kaynak ekle", "Ekle"], ["kategori", "Kendi kategorilerin", "Kategori"], ["saklama", "Saklama", "Saklama"], ["algo", "Algoritma", "Algo"]] : [["gosterim", "Display", "View"], ["dil", "Language", "Lang"], ["sabah", "Morning briefing", "Morning"], ["bildirim", "Alerts during the day", "Alerts"], ["kaynak", "Sources", "Sources"], ["ozel", "Add a source", "Add"], ["kategori", "Your categories", "Topics"], ["saklama", "Storage", "Storage"], ["algo", "Algorithm", "Algo"]]
+  let qf = replace(replace(replace(replace(replace(replace(lower(replace(trim(q), "İ", "i")), "ı", "i"), "ç", "c"), "ğ", "g"), "ö", "o"), "ş", "s"), "ü", "u")
+  let listed2 = (src == null ? listed : inRegion.filter(s => any(s.sources, x => x.name == src))).filter(s => qf == "" || contains(s.k ?? "", qf)).sortBy(s => sirala == "onem" ? -(s.score ?? 0) : -s.time)
+  let follows = ayar.takip ?? []
+  let takipList = inRegion.filter(s => s.takip != null).sortBy(s => -s.time)
+  let algo = data.algo ?? {}
+
+  title: settings ? (tr ? "Ayarlar" : "Settings") : story != null ? (cats[story.cat] ?? "Haber") : src != null ? src : "Haberler"
+  back: story != null || settings || src != null
+  onBack: { if story != null || settings { open = null; settings = false } else { src = null } }
+
+  // kategori rengi
+  component Etiket(k, label) {
+    Text {
+      text: label; style: label; bold: true
+      color: k == "gundem" ? "#E5484D" : k == "dunya" ? "#3B82F6" : k == "ekonomi" ? "#E0A82E" : k == "spor" ? "#30A46C" : k == "bilim" ? "#8E4EC6" : k == "saglik" ? "#12A594" : "#D6409F"
+    }
+  }
+
+  component Zaman(t, now) {
+    let ago = fmtAgo(t, now)
+    Text { text: ago == "now" ? "şimdi" : replace(replace(replace(ago, "d", " gün"), "h", " sa"), "m", " dk"); style: label; color: muted }
+  }
+
+  // tek satırlık sıkı liste
+  component Kompakt(s, now) {
+    Row {
+      gap: 10; align: top; padding: [4, 8]
+      Box {
+        width: 4; height: 34; radius: 2
+        background: s.cat == "gundem" ? "#E5484D" : s.cat == "dunya" ? "#3B82F6" : s.cat == "ekonomi" ? "#E0A82E" : s.cat == "spor" ? "#30A46C" : s.cat == "bilim" ? "#8E4EC6" : s.cat == "saglik" ? "#12A594" : "#D6409F"
+      }
+      Column {
+        gap: 1; weight: 1
+        Text { text: s.title; style: small; bold: true; maxLines: 2; color: s.breaking ? "#E5484D" : foreground }
+        Row {
+          gap: 6
+          Text { text: s.sources[0].name + (s.n > 1 ? " +${s.n - 1}" : ""); style: label; color: accent; maxLines: 1; weight: 1 }
+          Zaman { t: s.time; now: now }
+        }
+      }
+    }
+  }
+
+  // ızgara kutusu
+  component Kutu(s, ust, now) {
+    Column {
+      gap: 4; padding: [10, 10]; radius: 10; height: 132
+      background: alpha(foreground, 0.05)
+      Etiket { k: s.cat; label: ust[s.cat] ?? s.cat }
+      Text { text: s.title; style: small; bold: true; maxLines: 4; weight: 1 }
+      Row {
+        gap: 4
+        Text { text: s.n > 1 ? "${s.n} kaynak" : s.sources[0].name; style: label; color: accent; maxLines: 1; weight: 1 }
+        Zaman { t: s.time; now: now }
+      }
+    }
+  }
+
+  component Kart(s, ust, now, big) {
+    Column {
+      gap: 4
+      padding: [12, 10]
+      background: alpha(foreground, 0.05)
+      radius: 10
+      Row {
+        gap: 6; align: center
+        Etiket { k: s.cat; label: (ust[s.cat] ?? s.cat) + (s.auto ? "*" : "") }
+        if s.region == "dunya" { Text { text: "· DÜNYA"; style: label; color: muted } }
+        Spacer { weight: 1 }
+        if s.breaking { Text { text: "SON DAKİKA"; style: label; bold: true; color: "#E5484D" } }
+        Zaman { t: s.time; now: now }
+      }
+      Text { text: s.title; fontSize: big ? 19 : 15; bold: true; maxLines: 3 }
+      if big && s.summary != "" { Text { text: s.summary; style: small; color: muted; maxLines: 4 } }
+      Row {
+        gap: 6; align: center
+        Text { text: join(s.sources.map(x => x.name).take(3), " · "); style: small; color: accent; maxLines: 1; weight: 1 }
+        if s.n > 1 { Text { text: "${s.n} kaynak"; style: label; bold: true; color: background; background: accent; padding: [6, 2]; radius: 6 } }
+      }
+    }
+  }
+
+  component Haber(s, ust, now, stil) {
+    if stil == "kompakt" { Kompakt { s: s; now: now } }
+    else if stil == "izgara" { Kutu { s: s; ust: ust; now: now } }
+    else { Kart { s: s; ust: ust; now: now; big: stil == "manset" } }
+  }
+
+  // Sağa sürükle: kaydet (kayıtlıysa kaldır) · sola sürükle: paylaş. Dikey kaydırma bozulmaz.
+  component Kaydir(s, ust, now, stil, tip) {
+    let held = dragging == s.id
+    let past = held && abs(dragX) > 96
+    let isSaved = any(kayitli, k => k.id == s.id)
+    // Temadan: kaydet yaldız (temanın sarısı turuncuya çekilir), paylaş temanın mavisi; zemine karıştırılarak tonlanır
+    let tint = dragX > 0 ? mix(yellow, orange, 0.3) : blue
+    // iPhone gibi: kart kaydıkça açılan yer, kartın boyunda ve ona bitişik dolu renkli bir düğme olur.
+    // Renk dış kutunun zemini (dış kutu tam kart kadar), etiket açılan genişliğin ortasında.
+    Box {
+      fill: width; radius: 10
+      align: center
+      background: held && dragX != 0 ? (past ? tint : mix(background, tint, 0.7)) : transparent
+      if held && abs(dragX) > 56 {
+        Row {
+          fill: width; gap: 0
+          if dragX < 0 { Spacer { weight: 1 } }
+          Column {
+            width: abs(dragX); gap: 2; align: center
+            Column {
+              gap: 0; align: center; padding: [10, 6]; radius: 12
+              background: past ? tint : mix(background, tint, 0.7)
+              Text { text: dragX > 0 ? (isSaved ? "✕" : "★") : "↗"; style: title; color: background; align: center }
+              Text {
+                text: dragX > 0 ? (isSaved ? (tr ? "Kaldır" : "Unsave") : (tr ? "Kaydet" : "Save")) : (tr ? "Paylaş" : "Share")
+                style: small; bold: true; maxLines: 1; color: background; align: center
+              }
+            }
+          }
+        }
+      }
+      Box {
+        fill: width; radius: 10
+        opacity: contains(okundu, s.id) && !held ? 0.55 : 1
+        // Sürüklenirken alttaki rengi örtsün diye zemin rengi; köşeleri kartınkiyle aynı
+        background: held ? background : transparent
+        offset: [held ? dragX : 0, 0]
+        animate offset: spring(0.8, 400)
+        drag: horizontal
+        onDrag: {
+          dragX = dragging == s.id ? dragX + dx : dx
+          dragging = s.id
+        }
+        onDragEnd: {
+          if dragging == s.id && abs(dragX) > 96 {
+            haptic()
+            if dragX > 0 {
+              kayitli = isSaved ? kayitli.filter(k => k.id != s.id) : take([s] + kayitli, 100)
+            } else {
+              share(s.title + "\n" + s.link)
+            }
+          }
+          dragging = ""
+          dragX = 0
+        }
+        onTap: open = s.id
+        if tip == "kutu" { Kutu { s: s; ust: ust; now: now } } else { Haber { s: s; ust: ust; now: now; stil: stil } }
+      }
+    }
+  }
+
+  Column {
+    gap: 0
+    fill: true
+
+    if settings {
+      // ——— Ayarlar: bölümler tembel listede, sağdaki raydan başlığa atlanır ———
+      Box {
+        weight: 1; align: topStart
+        Row {
+          gap: 0; fill: true
+          Column {
+            lazy: true; scroll: sJump; gap: 0; weight: 1; padding: [16, 0, 4, 0]
+            onPress: sJump = -1
+            for b in bolumler key b[0] {
+              Column {
+                gap: 10; padding: [0, 12, 0, 14]
+                Text { text: b[1]; style: title }
+                if b[0] == "gosterim" {
+                  Flow {
+                    gap: 8
+                    for g in stiller {
+                      let on = stil == g[0]
+                      Text { text: g[1]; style: small; bold: on; color: on ? background : foreground; background: on ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: out = run("~/.local/bin/haber-ayar gorunum ${g[0]}") }
+                    }
+                  }
+                  Text {
+                    text: tr ? (stil == "kompakt" ? "Kompakt: tek satırda başlık, kaynak ve saat; en çok haber bir ekranda." : stil == "manset" ? "Manşet: büyük başlık ve özetle, gazete okur gibi." : stil == "izgara" ? "Izgara: iki sütunda kutular, göz gezdirmek için." : "Kart: başlık, kategori ve kaynaklar; dengeli.") : (stil == "kompakt" ? "Compact: headline, source and time on one line; the most stories per screen." : stil == "manset" ? "Headline: big titles with a summary, like reading a paper." : stil == "izgara" ? "Grid: boxes in two columns, for skimming." : "Card: title, category and sources; balanced.")
+                    style: small; color: muted
+                  }
+                } else if b[0] == "dil" {
+                  Text { text: tr ? "Ayarlar ve ana ekran kutusu bu dilde görünür. Otomatik, telefonun diline uyar." : "Settings and the home-screen tile use this language. Automatic follows the phone's language."; style: small; color: muted }
+                  Flow {
+                    gap: 8
+                    for g in [["oto", tr ? "Otomatik (${lang() == 'tr' ? 'Türkçe' : 'English'})" : "Automatic (${lang() == 'tr' ? 'Türkçe' : 'English'})"], ["tr", "Türkçe"], ["en", "English"]] {
+                      let on = dil == g[0]
+                      Text { text: g[1]; style: small; bold: on; color: on ? background : foreground; background: on ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: out = run("~/.local/bin/haber-ayar dil ${g[0]}") }
+                    }
+                  }
+                } else if b[0] == "sabah" {
+                  Text { text: tr ? "Her sabah bu saatte dünün ve gecenin haberleri derlenir, bildirim gelir." : "Every morning at this time, yesterday's and last night's news is compiled and you get a notification."; style: small; color: muted }
+                  Flow {
+                    gap: 8
+                    for t in ["06:30", "07:00", "07:30", "08:00", "08:30", "09:00"] {
+                      Text { text: t; style: small; bold: sabah == t; color: sabah == t ? background : foreground; background: sabah == t ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: out = run("~/.local/bin/haber-ayar sabah ${sh(t)}") }
+                    }
+                  }
+                } else if b[0] == "bildirim" {
+                  Text { text: tr ? "Son dakika haberleri ve 3+ kaynağın aynı anda verdiği haberler bildirilir. 23:00–07:00 arası sessiz." : "Breaking news and stories reported by 3+ sources at once are notified. Quiet from 23:00 to 07:00."; style: small; color: muted }
+                  Flow {
+                    gap: 8
+                    Text { text: tr ? "Kapalı" : "Off"; style: small; bold: !bildirim; color: !bildirim ? background : foreground; background: !bildirim ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: out = run("~/.local/bin/haber-ayar bildirim false") }
+                    for d in [15, 30, 60, 120] {
+                      let on = bildirim && sik == d
+                      Text { text: d < 60 ? (tr ? "${d} dk" : "${d} min") : (tr ? "${d / 60} saat" : "${d / 60} h"); style: small; bold: on; color: on ? background : foreground; background: on ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: out = run("~/.local/bin/haber-ayar bildirim true aralik ${d}") }
+                    }
+                  }
+                } else if b[0] == "kaynak" {
+                  Text { text: tr ? "Teknoloji, ekonomi ve spor sitelerinin her haberi kendi alanına girer. Dokunarak aç ya da kapat; değişiklik bir sonraki taramada geçerli." : "Every story from a tech, business or sports site goes into its own field. Tap to turn a source on or off; it applies from the next scan."; style: small; color: muted }
+                  for t in turler {
+                    let grup = srcList.filter(x => x.tur == t[0])
+                    if len(grup) > 0 {
+                      Text { text: upper(t[1]); style: label; bold: true; color: muted; padding: [0, 6, 0, 0] }
+                      Flow {
+                        gap: 6
+                        for kn in grup {
+                          let on = !contains(kapali, kn.name)
+                          Text {
+                            text: (on ? "✓ " : "") + kn.name + (kn.dunya ? " 🌐" : "")
+                            style: small
+                            color: on ? foreground : muted
+                            background: on ? alpha(accent, 0.22) : alpha(foreground, 0.05)
+                            padding: [10, 5]; radius: 12
+                            onTap: out = run("~/.local/bin/haber-ayar kapali ${sh(toJson(on ? kapali + [kn.name] : kapali.filter(k => k != kn.name)))}")
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if len(data.errors ?? []) > 0 {
+                    Text { text: "${tr ? 'Son taramada ulaşılamayan' : 'Unreachable in the last scan'}: ${join(data.errors, '; ')}"; style: small; color: red }
+                  }
+                } else if b[0] == "ozel" {
+                  Text { text: tr ? "Bir sitenin adresini ya da RSS bağlantısını yaz; akış kendiliğinden bulunur. Önce türünü seç." : "Type a site's address or its RSS link; the feed is found automatically. Pick its type first."; style: small; color: muted }
+                  for ko in ozel {
+                    Row {
+                      gap: 8; align: center
+                      Column {
+                        weight: 1; gap: 0
+                        Text { text: ko.ad + (contains(kapali, ko.ad) ? (tr ? " (kapalı)" : " (off)") : ""); style: small; bold: true; maxLines: 1 }
+                        Text { text: "${first(turSec.filter(t => t[0] == (ko.tur ?? 'genel')))[1] ?? turler[0][1]} · ${ko.url}"; style: label; color: muted; maxLines: 1 }
+                      }
+                      Text {
+                        text: tr ? "Sil" : "Remove"; style: small; color: red; padding: [10, 5]; radius: 12; background: alpha(red, 0.12)
+                        onTap: { kOut = null; out = run("~/.local/bin/haber-kaynak sil ${sh(ko.url)} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+                      }
+                    }
+                  }
+                  Flow {
+                    gap: 6
+                    for tt in turSec {
+                      let on = yeniTur == tt[0]
+                      Text { text: tt[1]; style: label; bold: on; color: on ? background : foreground; background: on ? accent : alpha(foreground, 0.08); padding: [10, 5]; radius: 12; onTap: yeniTur = tt[0] }
+                    }
+                  }
+                  Input {
+                    placeholder: tr ? "site ya da RSS adresi: webrazzi.com" : "site or RSS address: theverge.com"; clear: true
+                    onSubmit: { if trim(value) != "" && !kBusy { kBusy = true; kOut = run("~/.local/bin/haber-kaynak ekle ${sh(trim(value))} ${sh(yeniTur)}") } }
+                  }
+                  if kBusy {
+                    Text { text: tr ? "Akış aranıyor…" : "Looking for the feed…"; style: small; color: muted }
+                  } else if kSonuc != null {
+                    Text {
+                      text: kSonuc.ok == true ? (kSonuc.ad != null ? (tr ? "✓ ${kSonuc.ad} eklendi (${kSonuc.n} haber). Tarama başladı." : "✓ ${kSonuc.ad} added (${kSonuc.n} stories). Scanning now.") : (tr ? "Kaynak silindi." : "Source removed.")) : "✕ " + (tr ? (kSonuc.hata ?? "eklenemedi") : kSonuc.kod == "ulasilamadi" ? "couldn't reach that address" : kSonuc.kod == "akis_yok" ? "no RSS feed found at this address" : kSonuc.kod == "bos" ? "the feed has no stories" : kSonuc.kod == "zaten" ? "this feed is already added" : "couldn't add it")
+                      style: small; color: kSonuc.ok == true ? accent : red
+                    }
+                  }
+                } else if b[0] == "kategori" {
+                  Text { text: tr ? "Bir ad ve anahtar kelimeler yaz: bunlardan biri geçen her haber bu kategoride de görünür (ana kategorisinde de kalır). Eklediğin bir kaynağı da doğrudan buraya bağlayabilirsin." : "Give it a name and keywords: every story mentioning one of them shows in this category too (it stays in its main one). A source you add can also be tied to it directly."; style: small; color: muted }
+                  for kk in kategoriler {
+                    Row {
+                      gap: 8; align: center
+                      Column {
+                        weight: 1; gap: 0
+                        Text { text: "${kk.ad} · ${count(stories, s => contains(s.ek ?? [], kk.key))} ${tr ? 'haber' : 'stories'}"; style: small; bold: true; maxLines: 1 }
+                        Text { text: join(kk.kelimeler ?? [], ", "); style: label; color: muted; maxLines: 2 }
+                      }
+                      Text {
+                        text: tr ? "Sil" : "Remove"; style: small; color: red; padding: [10, 5]; radius: 12; background: alpha(red, 0.12)
+                        onTap: { if cat == kk.key { cat = "hepsi" }; out = run("~/.local/bin/haber-kaynak kategori-sil ${sh(kk.key)} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+                      }
+                    }
+                  }
+                  Input { placeholder: tr ? "kategori adı: Yapay zekâ, Deprem, Kripto…" : "category name: AI, Earthquakes, Crypto…"; text: yeniKatAd; onChange: yeniKatAd = value }
+                  Input {
+                    placeholder: yeniKatAd == "" ? (tr ? "önce bir ad yaz" : "type a name first") : (tr ? "anahtar kelimeler, virgülle: openai, chatgpt, yapay zeka" : "keywords, comma-separated: openai, chatgpt, ai"); clear: true
+                    onSubmit: { if trim(yeniKatAd) != "" && trim(value) != "" { busy = true; out = run("~/.local/bin/haber-kaynak kategori ${sh(trim(yeniKatAd))} ${sh(value)} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1"); yeniKatAd = "" } }
+                  }
+                } else if b[0] == "saklama" {
+                  Text { text: tr ? "Bu süreden eski haberler listeden kalkar (kaydettiklerin kalır). Uygulama hiçbir zaman ${(data.disk.max ?? 10000000) / 1000000} MB'tan fazla yer kaplamaz; dolarsa önce öğrenme verisi, sonra en eski haberler silinir." : "Stories older than this leave the list (saved ones stay). The app never takes more than ${(data.disk.max ?? 10000000) / 1000000} MB; when full, learning data goes first, then the oldest stories."; style: small; color: muted }
+                  Flow {
+                    gap: 8
+                    for h in [12, 24, 48, 72] {
+                      let on = (ayar.saklama ?? 48) == h
+                      Text { text: h < 48 ? (tr ? "${h} saat" : "${h} hours") : (tr ? "${h / 24} gün" : "${h / 24} days"); style: small; bold: on; color: on ? background : foreground; background: on ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: { busy = true; out = run("~/.local/bin/haber-ayar saklama ${h} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") } }
+                    }
+                  }
+                  if data.disk != null {
+                    Row {
+                      gap: 8; align: center
+                      let pct = clamp(round(data.disk.used * 100 / data.disk.max), 1, 99)
+                      Row {
+                        weight: 1; gap: 0
+                        Box { weight: pct; height: 6; radius: 3; background: data.disk.used > data.disk.max * 0.9 ? red : accent }
+                        Box { weight: 100 - pct; height: 6; radius: 3; background: alpha(foreground, 0.08) }
+                      }
+                      Text { text: "${fmtNum(data.disk.used / 1000000, 1)} / ${data.disk.max / 1000000} MB"; style: label; color: muted }
+                    }
+                  }
+                } else if b[0] == "algo" {
+                  Text {
+                    text: tr ? "Kategori: kategori akışı ya da alan sitesi etiketi kesin; etiketsizler için her taramada öğrenen model (${algo.corpus ?? '…'} etiketli haberden). Önem: kaç farklı genel kaynağın verdiği, etki (zam, yasak, deprem, seçim…), tazelik, son dakika; çekiliş, burç, indirim gibi gürültü düşer." : "Category: a category feed or a specialist site's label is certain; unlabeled stories go to a model that learns on every scan (from ${algo.corpus ?? '…'} labeled stories). Importance: how many general sources report it, impact (price hikes, bans, earthquakes, elections…), freshness, breaking; noise like lotteries, horoscopes and sales drops."
+                    style: small; color: muted
+                  }
+                  if algo.p10 != null {
+                    Text {
+                      text: tr ? "Karne: en önemli 10 haberden ${algo.p10} tanesi TRT manşetinde de var (son 7 gün ort. ${algo.p10week}, ${algo.runs} tarama)." : "Score: ${algo.p10} of the top 10 stories are also TRT's headlines (7-day avg. ${algo.p10week}, ${algo.runs} scans)."
+                      style: small; color: foreground
+                    }
+                  }
+                  Text { text: tr ? "Arka plan için ana ekrandaki “Haber nabzı” kutusu gerekir: bildirimleri ve sabah bültenini o tetikler." : "Background work needs the “Haber nabzı” tile on the home screen: it triggers notifications and the morning briefing."; style: small; color: muted }
+                  Spacer { height: screenInset + 200 }
+                }
+              }
+            }
+          }
+          // Sağ ray: başlıkların kısa adları; dokun ya da parmağını gezdir
+          Column {
+            width: 62; gap: 0; padding: [0, 8, 6, 0]
+            onTouch: {
+              if len(touches) > 0 {
+                if clamp(floor((first(touches).y - 8) / 40), 0, len(bolumler) - 1) != railIdx { haptic("light") }
+                railIdx = clamp(floor((first(touches).y - 8) / 40), 0, len(bolumler) - 1)
+                sJump = railIdx
+                railY = first(touches).y
+                railOn = true
+              } else { railOn = false }
+            }
+            for b in bolumler key b[0] {
+              let on = railIdx >= 0 && bolumler[railIdx][0] == b[0]
+              Box {
+                height: 40; align: center
+                Text { text: b[2]; style: label; bold: on; color: on ? accent : muted; maxLines: 1; align: center }
+              }
+            }
+          }
+        }
+        // Parmak raydayken başlığın büyük önizlemesi
+        // Parmak raydayken başlığın büyük önizlemesi: listenin ortasında sabit (iPhone rehberindeki harf gibi),
+        // böylece rayın ve dokunmanın koordinatından bağımsız, hep ekranın içinde
+        if railOn && railIdx >= 0 {
+          Row {
+            fill: true; gap: 0; align: center
+            Spacer { width: 16 }
+            Spacer { weight: 1 }
+            Text {
+              text: bolumler[railIdx][1]; style: title; color: background; background: accent; maxLines: 1
+              padding: [20, 12]; radius: 16
+            }
+            Spacer { weight: 1 }
+            Spacer { width: 62 }
+          }
+        }
+      }
+    } else if story != null {
+      // ——— Haber ayrıntısı ———
+      Column {
+        scroll: true; gap: 10; padding: [16, 12]; weight: 1
+        Row {
+          gap: 6
+          Etiket { k: story.cat; label: ust[story.cat] ?? story.cat }
+          Text { text: "· ${story.region == 'dunya' ? 'Dünya' : 'Türkiye'} · ${fmtTime(story.time, 'd MMM HH:mm', null, 'tr')}"; style: label; color: muted }
+        }
+        Text { text: story.title; fontSize: 21; bold: true }
+        if story.summary != "" { Text { text: story.summary; color: muted } }
+        Spacer { height: 4 }
+        Text { text: story.n > 1 ? "${story.n} kaynak bu haberi verdi" : "Kaynak"; style: label; color: muted }
+        if story.auto { Text { text: "* Kategori, kaynağı kategori belirtmediği için algoritmayla bulundu."; style: label; color: muted } }
+        for ks in story.sources {
+          Column {
+            gap: 2; padding: [12, 10]; radius: 10
+            background: alpha(foreground, 0.05)
+            onTap: url(ks.link)
+            Row {
+              Text { text: "${ks.name} ›"; style: small; bold: true; color: accent; padding: [0, 2]; onTap: { src = ks.name; open = null; view = "tumu"; cat = "hepsi"; limit = 60 } }
+              Spacer { weight: 1 }
+              Text { text: fmtTime(ks.time, "HH:mm", null, "tr"); style: label; color: muted }
+            }
+            Text { text: ks.title; maxLines: 3 }
+            Text { text: "Habere git ›"; style: label; color: muted }
+          }
+        }
+        if len(gelismeler) > 0 {
+          Text { text: "BU KONUDAKİ GELİŞMELER"; style: label; bold: true; color: muted; padding: [0, 8, 0, 0] }
+          for g in gelismeler.take(6) key g.id {
+            Row {
+              gap: 10; align: top; padding: [4, 6]
+              onTap: open = g.id
+              Text { text: fmtTime(g.time, "HH:mm", null, "tr"); style: label; color: accent; width: 44 }
+              Text { text: g.title; style: small; maxLines: 2; weight: 1 }
+            }
+          }
+        }
+        Row {
+          gap: 8
+          Button { text: saved ? "Kaydedildi ✓" : "Kaydet"; onTap: kayitli = saved ? kayitli.filter(k => k.id != story.id) : take([story] + kayitli, 100) }
+          Button { text: "Paylaş"; onTap: share("${story.title}\n${story.link}") }
+          Button { text: "Kopyala"; onTap: copy(story.link) }
+        }
+        Spacer { height: screenInset }
+      }
+    } else {
+      // ——— Üst bar: görünüm, bölge ———
+      Column {
+        gap: 8; padding: [12, 4, 12, 8]
+        Row {
+          gap: 8; align: center
+          for v in [["bulten", "Bülten"], ["son", "Son dakika"], ["tumu", "Akış"], ["takip", "Takip"]] {
+            Text { text: v[1]; style: small; bold: view == v[0]; color: view == v[0] ? background : foreground; background: view == v[0] ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: { view = v[0]; limit = 60 } }
+          }
+          Spacer { weight: 1 }
+          if view == "tumu" { Text { text: "⌕"; fontSize: 22; color: arama || q != "" ? accent : muted; padding: [6, 0]; onTap: { arama = !arama; if !arama { q = "" } } } }
+          Text { text: "⚙"; fontSize: 20; color: muted; padding: [6, 2]; onTap: settings = true }
+        }
+        Row {
+          gap: 6; align: center
+          for r in [["hepsi", "Hepsi"], ["tr", "Türkiye"], ["dunya", "Dünya"]] {
+            Text {
+              text: r[1]; style: small; bold: region == r[0]
+              color: region == r[0] ? accent : muted
+              padding: [4, 2]
+              onTap: region = r[0]
+            }
+          }
+          Spacer { weight: 1 }
+          if view != "bulten" {
+            Text { text: sirala == "onem" ? "★ önem" : "◷ zaman"; style: label; color: accent; padding: [6, 2]; onTap: { sirala = sirala == "onem" ? "zaman" : "onem"; limit = 60 } }
+          }
+          Text {
+            text: busy ? "taranıyor…" : data == null ? "" : "${fmtTime(data.updated, 'HH:mm', null, 'tr')} ↻"
+            style: label; color: muted; padding: [4, 2]
+            onTap: { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+          }
+        }
+        if view == "tumu" && arama {
+          Row {
+            gap: 8; align: center
+            Input { text: q; placeholder: "ara: kelime ya da kaynak"; focus: true; weight: 1; onChange: { q = value; limit = 60 } }
+            Text { text: "✕"; color: muted; padding: [8, 4]; onTap: { q = ""; arama = false } }
+          }
+        }
+        if view == "tumu" && src == null {
+          Row {
+            scroll: true; gap: 6
+            Text { text: "Tümü"; style: small; bold: cat == "hepsi"; color: cat == "hepsi" ? background : foreground; background: cat == "hepsi" ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: { cat = "hepsi"; limit = 60 } }
+            for k in catKeys {
+              Text { text: "${cats[k] ?? k} ${count(inRegion, s => s.cat == k || contains(s.ek ?? [], k))}"; style: small; bold: cat == k; color: cat == k ? background : foreground; background: cat == k ? accent : alpha(foreground, 0.08); padding: [12, 6]; radius: 14; onTap: { cat = k; limit = 60 } }
+            }
+          }
+        }
+      }
+
+      if data == null {
+        Column {
+          weight: 1; align: center; justify: center; gap: 12; padding: 24
+          Text { text: "Henüz haber derlenmedi"; style: title; align: center }
+          Text { text: "İlk taramayı başlatmak için dokun."; color: muted; align: center }
+          Button { text: busy ? "taranıyor…" : "Haberleri derle"; onTap: { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") } }
+        }
+      } else if view == "bulten" {
+        // ——— Sabah bülteni ———
+        Column {
+          scroll: true; gap: 10; padding: [12, 4]; weight: 1
+          onPull: { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+          Text {
+            text: "${fmtTime(now, 'd MMMM EEEE', null, 'tr')} bülteni"
+            style: title
+          }
+          Text {
+            text: "Dün sabahtan bu yana · ${m.generated == null ? '' : fmtTime(m.generated, 'HH:mm', null, 'tr') + ' itibarıyla'}"
+            style: small; color: muted
+          }
+          Text { text: "ÖNE ÇIKANLAR"; style: label; bold: true; color: muted }
+          for s in topStories.take(5) key s.id {
+            Kaydir { s: s; ust: ust; now: now; stil: "manset"; tip: "haber" }
+          }
+          for k in catKeys {
+            let ids = get(m.cats ?? {}, k, [])
+            let ss = ids.map(i => first(get(byId, i, []))).filter(s => s != null && (region == "hepsi" || s.region == region) && !contains(m.top ?? [], s.id))
+            if len(ss) > 0 {
+              Row {
+                padding: [0, 10, 0, 0]; align: center
+                Etiket { k: k; label: ust[k] ?? k }
+                Spacer { weight: 1 }
+                Text { text: "tümü ›"; style: label; color: muted; padding: [6, 2]; onTap: { view = "tumu"; cat = k; limit = 60 } }
+              }
+              if stil == "izgara" {
+                Grid {
+                  columns: 2; gap: 8
+                  for s in ss.take(4) key s.id { Kaydir { s: s; ust: ust; now: now; stil: stil; tip: "kutu" } }
+                }
+              } else {
+                for s in ss.take(4) key s.id {
+                  Kaydir { s: s; ust: ust; now: now; stil: stil; tip: "haber" }
+                }
+              }
+            }
+          }
+          Spacer { height: screenInset + 12 }
+        }
+      } else if view == "takip" {
+        // ——— Takip ve kaydedilenler ———
+        Column {
+          gap: 8; padding: [12, 0]
+          Row {
+            gap: 14
+            for t in [["takip", "Takip ettiklerim"], ["kayit", "Kaydedilenler ${len(kayitli)}"]] {
+              Text { text: t[1]; style: small; bold: takipTab == t[0]; color: takipTab == t[0] ? accent : muted; padding: [2, 4]; onTap: takipTab = t[0] }
+            }
+          }
+          if takipTab == "takip" {
+            Flow {
+              gap: 6
+              for k in follows {
+                Text {
+                  text: "${k}  ✕"; style: small; color: foreground; background: alpha(accent, 0.22); padding: [10, 5]; radius: 12
+                  onTap: out = run("~/.local/bin/haber-ayar takip ${sh(toJson(follows.filter(f => f != k)))} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1")
+                }
+              }
+            }
+            Input {
+              placeholder: "kelime ekle: Galatasaray, deprem, iPhone…"; clear: true
+              onSubmit: { if trim(value) != "" && !contains(follows, trim(value)) { busy = true; out = run("~/.local/bin/haber-ayar takip ${sh(toJson(follows + [trim(value)]))} && setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") } }
+            }
+            Text { text: len(follows) == 0 ? "Takip ettiğin kelime geçen her yeni haber bildirilir (23:00–07:00 sessiz)." : "${len(takipList)} haber · yenileri bildirim olarak gelir"; style: label; color: muted }
+          }
+        }
+        let tl = takipTab == "takip" ? takipList : kayitli
+        Column {
+          lazy: true; gap: stil == "kompakt" ? 2 : 8; padding: [12, 4, 12, 0]; weight: 1
+          for s in tl.take(limit) key s.id {
+            Kaydir { s: s; ust: ust; now: now; stil: stil == "izgara" ? "kart" : stil; tip: "haber" }
+          }
+          if len(tl) == 0 { Text { text: takipTab == "takip" ? (len(follows) == 0 ? "" : "Şimdilik eşleşen haber yok.") : "Bir haberi açıp Kaydet'e dokun."; color: muted; align: center; padding: 24 } }
+          Spacer { height: screenInset + 12 }
+        }
+      } else {
+        // ——— Son dakika / kategoriler ———
+        let list = view == "son" ? breaking : listed2
+        if stil == "izgara" {
+          Grid {
+            lazy: true; columns: 2; gap: 8; padding: [12, 0]; weight: 1
+            onPull: { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+            for s in list.take(limit) key s.id {
+              Kaydir { s: s; ust: ust; now: now; stil: stil; tip: "kutu" }
+            }
+          }
+          if len(list) > limit {
+            Text { text: "Daha fazla (${len(list) - limit}) ›"; style: small; color: accent; align: center; padding: [12, 10, 12, screenInset + 10]; onTap: limit = limit + 60 }
+          }
+        } else {
+          Column {
+            lazy: true; gap: stil == "kompakt" ? 2 : 8; padding: [12, 0]; weight: 1
+            onPull: { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+            for s in list.take(limit) key s.id {
+              Kaydir { s: s; ust: ust; now: now; stil: stil; tip: "haber" }
+            }
+            if len(list) > limit {
+              Button { text: "Daha fazla (${len(list) - limit})"; onTap: limit = limit + 60 }
+            }
+            if len(list) == 0 { Text { text: "Bu seçimde haber yok."; color: muted; align: center; padding: 24 } }
+            Spacer { height: screenInset + 12 }
+          }
+        }
+      }
+    }
+  }
+
+  on data.updated { busy = false }
+  on settings { sJump = -1; railIdx = -1; railOn = false }
+  on kOut {
+    kBusy = false
+    if value != null && contains(value, "\"ok\": true") { busy = true; out = run("setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1") }
+  }
+  on open { if value != null { okundu = take([value] + okundu.filter(i => i != value), 400) } }
+}

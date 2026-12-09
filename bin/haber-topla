@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Haber derleyici v2: Türk ve dünya kaynaklarından RSS toplar, aynı haberi birleştirir,
+kategorilere ayırır, önemine göre puanlar, sabah bülteni üretir ve son dakika bildirir.
+
+Tasarım ölçülerek seçildi (2026-12-09 deneyi, 8 kaynak / 1750 etiketli haber, TRT manşeti ölçüt):
+- Kategori: kategori akışının ya da alan sitesinin etiketi kesin; etiketsiz haber için
+  melez Naive Bayes + ağırlıklı sözlük + RSS <category> (kaynak dışarıda doğruluk %80,
+  eski kural %61; editörler arası uyum %76). Model her taramada etiketli akışlardan öğrenir.
+- Kümeleme: IDF ağırlıklı başlık örtüşmesi + sürüm kalkanı (iPhone 17 ≠ iPhone 18).
+- Önem: 3·log(1+genel kaynak) + 0,8·etki + 2·e^(−yaş/12s) + son dakika − 4·gürültü.
+
+Çıktı: ~/.cache/haber/news.json (Haberler uygulaması ve haber kutusu okur)
+Kullanım: haber-topla [--notify] [--morning] [--quiet]
+"""
+import json, os, re, sys, time, html, math, hashlib, subprocess, unicodedata, collections, fcntl
+import urllib.request
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, wait
+from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
+
+CACHE = os.path.expanduser("~/.cache/haber")
+OUT = os.path.join(CACHE, "news.json")
+STATE = os.path.join(CACHE, "state.json")
+CORPUS = os.path.join(CACHE, "corpus.json")
+TZ = timezone(timedelta(hours=3))  # Türkiye
+KEEP_HOURS = 48
+TR_AS_GMT = {"CNN Türk"}  # Türkiye saatini GMT etiketiyle yazan akışlar
+FEED_DEADLINE = 12   # bir akış için en çok saniye
+TOTAL_DEADLINE = 25  # bütün çekim için en çok saniye
+CORPUS_MAX = 9000
+DISK_MB = 10         # Broa'nın sınırı: Haberler'in bütün dosyaları (önbellek + deney) bunu aşmaz
+CORPUS_MIN = 2000    # yer darlığında modelin en az öğrenme örneği
+
+# (kaynak adı, bölge, kategori, url). Kategori: akışın kendi etiketi; None ya da "son" ise model bulur.
+FEEDS = [
+    # Türkiye, genel
+    ("TRT Haber", "tr", "son", "https://www.trthaber.com/sondakika_articles.rss"),
+    ("TRT Haber", "tr", "gundem", "https://www.trthaber.com/gundem_articles.rss"),
+    ("TRT Haber", "dunya", "dunya", "https://www.trthaber.com/dunya_articles.rss"),
+    ("TRT Haber", "tr", "ekonomi", "https://www.trthaber.com/ekonomi_articles.rss"),
+    ("TRT Haber", "tr", "spor", "https://www.trthaber.com/spor_articles.rss"),
+    ("TRT Haber", "tr", "bilim", "https://www.trthaber.com/bilim_teknoloji_articles.rss"),
+    ("TRT Haber", "tr", "saglik", "https://www.trthaber.com/saglik_articles.rss"),
+    ("TRT Haber", "tr", "kultur", "https://www.trthaber.com/kultur_sanat_articles.rss"),
+    ("NTV", "tr", "son", "https://www.ntv.com.tr/son-dakika.rss"),
+    ("NTV", "tr", "gundem", "https://www.ntv.com.tr/gundem.rss"),
+    ("NTV", "tr", "gundem", "https://www.ntv.com.tr/turkiye.rss"),
+    ("NTV", "dunya", "dunya", "https://www.ntv.com.tr/dunya.rss"),
+    ("NTV", "tr", "ekonomi", "https://www.ntv.com.tr/ekonomi.rss"),
+    ("NTV", "tr", "bilim", "https://www.ntv.com.tr/teknoloji.rss"),
+    ("NTV", "tr", "saglik", "https://www.ntv.com.tr/saglik.rss"),
+    ("Sözcü", "tr", "son", "https://www.sozcu.com.tr/feeds-son-dakika"),
+    ("Sözcü", "tr", "gundem", "https://www.sozcu.com.tr/feeds-rss-category-gundem"),
+    ("Sözcü", "dunya", "dunya", "https://www.sozcu.com.tr/feeds-rss-category-dunya"),
+    ("Sözcü", "tr", "ekonomi", "https://www.sozcu.com.tr/feeds-rss-category-ekonomi"),
+    ("Sözcü", "tr", "spor", "https://www.sozcu.com.tr/feeds-rss-category-spor"),
+    ("Sözcü", "tr", "saglik", "https://www.sozcu.com.tr/feeds-rss-category-saglik"),
+    ("Sözcü", "tr", "kultur", "https://www.sozcu.com.tr/feeds-rss-category-kultur-sanat"),
+    ("Habertürk", "tr", "gundem", "https://www.haberturk.com/rss/kategori/gundem.xml"),
+    ("Habertürk", "dunya", "dunya", "https://www.haberturk.com/rss/kategori/dunya.xml"),
+    ("Habertürk", "tr", "ekonomi", "https://www.haberturk.com/rss/kategori/ekonomi.xml"),
+    ("Habertürk", "tr", "spor", "https://www.haberturk.com/rss/kategori/spor.xml"),
+    ("Habertürk", "tr", "bilim", "https://www.haberturk.com/rss/kategori/teknoloji.xml"),
+    ("Habertürk", "tr", "saglik", "https://www.haberturk.com/rss/kategori/saglik.xml"),
+    ("Habertürk", "tr", "kultur", "https://www.haberturk.com/rss/kategori/kultur-sanat.xml"),
+    ("CNN Türk", "tr", "gundem", "https://www.cnnturk.com/feed/rss/turkiye/news"),
+    ("CNN Türk", "dunya", "dunya", "https://www.cnnturk.com/feed/rss/dunya/news"),
+    ("CNN Türk", "tr", "ekonomi", "https://www.cnnturk.com/feed/rss/ekonomi/news"),
+    ("CNN Türk", "tr", "spor", "https://www.cnnturk.com/feed/rss/spor/news"),
+    ("CNN Türk", "tr", "saglik", "https://www.cnnturk.com/feed/rss/saglik/news"),
+    ("CNN Türk", "tr", "kultur", "https://www.cnnturk.com/feed/rss/kultur-sanat/news"),
+    ("Cumhuriyet", "tr", "son", "https://www.cumhuriyet.com.tr/rss/son_dakika.xml"),
+    ("Halk TV", "tr", None, "https://www.halktv.com.tr/service/rss.php"),
+    ("Gazete Duvar", "tr", None, "https://www.gazeteduvar.com.tr/export/rss"),
+    ("BBC Türkçe", None, None, "https://feeds.bbci.co.uk/turkce/rss.xml"),
+    ("DW Türkçe", None, None, "https://rss.dw.com/rdf/rss-tur-all"),
+    ("Independent Türkçe", None, None, "https://www.indyturk.com/rss.xml"),
+    # Türkiye, alan siteleri (kategorisi kaynağın türünden gelir)
+    ("Webtekno", "tr", None, "https://www.webtekno.com/rss.xml"),
+    ("Androdom", "tr", None, "https://www.androdom.com.tr/feed.xml"),
+    ("ShiftDelete", "tr", None, "https://www.shiftdelete.net/feed"),
+    ("DonanımHaber", "tr", None, "https://www.donanimhaber.com/rss/tum/"),
+    ("Chip", "tr", None, "https://www.chip.com.tr/rss"),
+    ("LOG", "tr", None, "https://www.log.com.tr/feed/"),
+    ("Bloomberg HT", "tr", None, "https://www.bloomberght.com/rss"),
+    ("Dünya", "tr", None, "https://www.dunya.com/rss"),
+    ("Ekonomim", "tr", None, "https://www.ekonomim.com/export/rss"),
+    ("Fotomaç", "tr", None, "https://www.fotomac.com.tr/rss/anasayfa.xml"),
+    ("A Spor", "tr", None, "https://www.aspor.com.tr/rss/anasayfa.xml"),
+    # Dünya
+    ("BBC World", "dunya", "dunya", "https://feeds.bbci.co.uk/news/world/rss.xml"),
+    ("Al Jazeera", "dunya", "dunya", "https://www.aljazeera.com/xml/rss/all.xml"),
+    ("NYT", "dunya", "dunya", "https://rss.nytimes.com/services/xml/rss/nyt/World.xml"),
+    ("France 24", "dunya", "dunya", "https://www.france24.com/en/rss"),
+    ("DW", "dunya", "dunya", "https://rss.dw.com/rdf/rss-en-world"),
+    ("NPR", "dunya", "dunya", "https://feeds.npr.org/1004/rss.xml"),
+    ("BBC Tech", "dunya", None, "https://feeds.bbci.co.uk/news/technology/rss.xml"),
+    ("The Verge", "dunya", None, "https://www.theverge.com/rss/index.xml"),
+    ("Ars Technica", "dunya", None, "https://feeds.arstechnica.com/arstechnica/index"),
+    ("Engadget", "dunya", None, "https://www.engadget.com/rss.xml"),
+]
+# Gösterilmez; yalnız algoritma karnesi için editör ölçütü
+OZEL = set()  # elle eklenen kaynak adları
+OZEL_KAT = {}  # elle eklenen kaynak -> kendi kategorileri
+MANSET = ("TRT Manşet", "tr", "manset", "https://www.trthaber.com/manset_articles.rss")
+
+# Kaynak türü: genel kaynaklar dışındakiler her haberini kendi alanına yazar
+SOURCE_TYPE = {
+    "Webtekno": "bilim", "Androdom": "bilim", "ShiftDelete": "bilim", "DonanımHaber": "bilim",
+    "Chip": "bilim", "LOG": "bilim", "BBC Tech": "bilim", "The Verge": "bilim",
+    "Ars Technica": "bilim", "Engadget": "bilim",
+    "Bloomberg HT": "ekonomi", "Dünya": "ekonomi", "Ekonomim": "ekonomi",
+    "Fotomaç": "spor", "A Spor": "spor",
+}
+TYPE_NAMES = {"genel": "Genel haber", "bilim": "Teknoloji", "ekonomi": "Ekonomi", "spor": "Spor"}
+CATS = {
+    "gundem": "Gündem", "dunya": "Dünya", "ekonomi": "Ekonomi", "spor": "Spor",
+    "bilim": "Bilim-Teknoloji", "saglik": "Sağlık", "kultur": "Kültür-Sanat",
+}
+CAT_KEYS = list(CATS)
+
+STOP = set("""ve ile de da bir bu su o icin gibi daha en cok olan oldu olarak ise mi mu ne ki her tum
+son dakika dakika haber haberi aciklama acikladi yeni ilk iki uc sonra once kadar veya ama
+the a an of to in on for and is are was with by at from as that this after over says said new its""".split())
+SHORT = {"ea", "ai", "5g", "vi", "ab", "bm", "f1", "ev", "ak"}
+# Kümelemede anlam taşımayan kalıp fiiller/sözler: "sona erdi", "belli oldu" iki ayrı olayı birleştirmesin
+GENERIC = set("""sona erdi belli aciklandi acikladi basladi baslad geldi verdi yapti etti edildi oldu olacak
+olur gore uzere hakkinda iliskin yonelik karar kararı aciklama gelisme flas iste neler nedir nasil var yok
+dikkat cekti uyardi tepki gundem""".split())
+
+# ---------- metin ----------
+def fold(s):
+    s = s.replace("ı", "i").replace("İ", "i").replace("I", "i")
+    s = unicodedata.normalize("NFKD", s.lower())
+    return "".join(c for c in s if not unicodedata.combining(c))
+
+
+def clean(s, n=None):
+    if not s:
+        return ""
+    s = re.sub(r"<[^>]+>", " ", html.unescape(html.unescape(s)))
+    s = re.sub(r"\s+", " ", s).strip()
+    if n and len(s) > n:
+        s = s[:n].rsplit(" ", 1)[0] + "…"
+    return s
+
+
+def words(text):
+    return re.findall(r"[a-z0-9]+", fold(text))
+
+
+def toks(text, stem=5):
+    """Model belirteçleri: kök (ilk n harf), durak sözcükler atılır."""
+    return [w[:stem] for w in words(text) if len(w) > 1 and w not in STOP]
+
+
+def ktoks(text):
+    """Kümeleme belirteçleri: kök6; sayılar ve anlamlı kısaltmalar korunur (Androdom Radar'dan)."""
+    return {w[:6] for w in words(text) if (len(w) > 2 or w.isdigit() or w in SHORT) and w not in STOP and w not in GENERIC}
+
+
+def has(f, ws):
+    return any(re.search(r"\b" + re.escape(w.strip()) + ("\\b" if w.endswith(" ") else ""), f) for w in ws)
+
+
+# ---------- akış okuma ----------
+def fetch(feed):
+    name, region, cat, url = feed
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) Haberler/2.0"})
+        start = time.monotonic()
+        buf = bytearray()
+        with urllib.request.urlopen(req, timeout=8) as r:
+            while len(buf) < 3_000_000:
+                chunk = r.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+                if time.monotonic() - start > FEED_DEADLINE:
+                    raise TimeoutError("akış çok yavaş")
+        data = bytes(buf)
+        root = ET.fromstring(data)
+    except Exception as e:
+        return feed, [], str(e)[:80]
+    items = []
+    for el in root.iter():
+        tag = el.tag.split("}")[-1]
+        if tag not in ("item", "entry"):
+            continue
+        d = {}
+        cats = []
+        for c in el:
+            t = c.tag.split("}")[-1]
+            if t == "link":
+                d["link"] = (c.text or c.get("href") or "").strip()
+            elif t == "category":
+                cats.append(c.text or c.get("term") or "")
+            elif t in ("title", "description", "summary", "pubDate", "date", "published", "updated", "guid"):
+                d.setdefault(t, c.text or "")
+        d["cats"] = cats
+        items.append(d)
+    return feed, items[:60], None
+
+
+def ptime(d):
+    for k in ("pubDate", "published", "updated", "date"):
+        v = (d.get(k) or "").strip()
+        if not v:
+            continue
+        try:
+            dt = parsedate_to_datetime(v)
+        except Exception:
+            try:
+                dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+            except Exception:
+                continue
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=TZ)
+        return int(dt.timestamp())
+    return None
+
+
+# ---------- kategori modeli: melez Naive Bayes ----------
+LEX = {
+    "spor": "futbol maç gol lig süper lig galatasaray fenerbahçe beşiktaş trabzonspor başakşehir milli takım teknik direktör "
+            "transfer basketbol voleybol tenis formula olimpiyat şampiyonlar ligi avrupa ligi uefa fifa tff derbi forvet "
+            "kaleci stoper hakem penaltı sezon puan tablosu euroleague nba atletizm güreş boks antrenör futbolcu sporcu "
+            "football match goal league coach",
+    "ekonomi": "ekonomi enflasyon faiz merkez bankası tcmb dolar euro kur borsa bist altın gram asgari ücret emekli maaş zam "
+               "vergi ihracat ithalat büyüme piyasa kredi akaryakıt benzin motorin hisse yatırım şirket milyar tl bütçe "
+               "cari açık işsizlik sanayi üretim fiyat konut kira fed tüfe banka finans halka arz temettü "
+               "economy inflation stocks market tariff oil price bank",
+    "bilim": "teknoloji yapay zeka bilim uzay nasa apple google samsung iphone android yazılım uygulama siber robot "
+             "çip işlemci telefon akıllı internet sosyal medya whatsapp instagram meta openai chatgpt claude microsoft "
+             "elektrikli otomobil tesla oyun konsol playstation xbox steam güncelleme bilim insanları araştırmacılar "
+             "keşif teleskop gezegen evren fosil iklim technology ai software space science",
+    "saglik": "sağlık hastalık tedavi ilaç aşı virüs salgın kanser kalp diyabet obezite beslenme doktor uzmanı "
+              "hastane bağışıklık vitamin uyku stres grip enfeksiyon bakteri ameliyat health disease vaccine",
+    "kultur": "sinema film dizi konser müzik albüm şarkı sergi kitap roman yazar tiyatro festival sanatçı oyuncu edebiyat "
+              "ödül müze opera bale yönetmen vizyon gişe şair resim heykel",
+    "dunya": "abd rusya ukrayna israil gazze filistin iran çin avrupa birliği ab nato bm trump putin zelenski almanya "
+             "fransa ingiltere suriye irak lübnan yunanistan beyaz saray kremlin washington moskova kiev tahran "
+             "pekin brüksel netanyahu hamas hizbullah husiler japonya hindistan pakistan afganistan venezuela "
+             "brezilya meksika kanada avustralya mısır suudi arabistan katar azerbaycan ermenistan gürcistan",
+}
+MULTI = ["süper lig", "milli takım", "teknik direktör", "şampiyonlar ligi", "avrupa ligi", "merkez bankası",
+         "asgari ücret", "yapay zeka", "sosyal medya", "avrupa birliği", "beyaz saray", "cari açık", "halka arz",
+         "bilim insanları", "puan tablosu", "suudi arabistan", "oil price", "gram altın"]
+PHRASE_INDEX = collections.defaultdict(list)  # ilk belirteç -> [(ifade, kategori)]
+for _c, _s in LEX.items():
+    _used = set()
+    for _m in MULTI:
+        if _m in _s:
+            _p = tuple(toks(_m)); PHRASE_INDEX[_p[0]].append((_p, _c)); _used.update(_m.split())
+    for _w in _s.split():
+        if _w not in _used:
+            _p = tuple(toks(_w))
+            if _p:
+                PHRASE_INDEX[_p[0]].append((_p, _c))
+RSS_TAGS = (("spor", ["spor"]), ("ekonomi", ["ekonomi", "finans"]), ("bilim", ["teknoloji", "bilim"]),
+            ("saglik", ["saglik"]), ("kultur", ["kultur", "sanat", "sinema"]), ("dunya", ["dunya", "world"]))
+LAMBDA, ALPHA, SUM_W = 3.0, 0.5, 1.0
+
+
+def lex_scores(t, weight, sc):
+    for i, w in enumerate(t):
+        for p, c in PHRASE_INDEX.get(w, ()):
+            if tuple(t[i:i + len(p)]) == p:
+                sc[c] += weight * len(p)
+
+
+class Model:
+    def __init__(self, corpus):
+        self.cnt = {c: collections.Counter() for c in CAT_KEYS}
+        self.tot = collections.Counter()
+        for d in corpus:
+            f = self.feats(d["t"], d["s"])
+            self.cnt[d["l"]].update(f)
+            self.tot[d["l"]] += sum(f.values())
+        self.V = len(set().union(*[set(c) for c in self.cnt.values()])) or 1
+        self.n = len(corpus)
+
+    @staticmethod
+    def feats(title, summary):
+        f = collections.Counter({t: 1.0 for t in toks(title)})
+        for t in set(toks(summary)):
+            f[t] += SUM_W
+        return f
+
+    def predict(self, title, summary, rsscats):
+        f = self.feats(title, summary)
+        lp = {}
+        for c in CAT_KEYS:
+            den = self.tot[c] + ALPHA * self.V
+            lp[c] = sum(v * math.log((self.cnt[c][t] + ALPHA) / den) for t, v in f.items())
+        sc = collections.Counter()
+        lex_scores(toks(title), 2, sc)
+        lex_scores(toks(summary), 1, sc)
+        for c, v in sc.items():
+            lp[c] += LAMBDA * v
+        for fc in rsscats:
+            ff = fold(fc or "")
+            for c, keys in RSS_TAGS:
+                if any(k in ff for k in keys):
+                    lp[c] += 3 * LAMBDA
+        best = sorted(lp, key=lp.get, reverse=True)
+        return best[0], lp[best[0]] - lp[best[1]]
+
+
+# ---------- önem ----------
+IMPACT = [["turkiye", "turk", "turkey"], ["zam"], ["fiyat", "ucret", "price"], ["ucretsiz"], ["indirim", "kampanya"],
+          ["yasak", "ban"], ["engel", "erisim"], ["kesinti", "coktu", "outage"], ["sizinti", "veri ihlali", "breach"],
+          ["guvenlik acigi"], ["vergi", "tax"], ["yasa", "duzenleme", "kanun", "teklif"], ["ceza", "fine"],
+          ["sorusturma", "gozalti", "tutuklama"], ["dava", "mahkeme", "court"], ["grev"], ["rekor", "record"],
+          ["deprem", "earthquake"], ["olu", "hayatini kaybetti", "killed", "dead"], ["saldiri", "attack"],
+          ["secim", "election"], ["cumhurbaskani", "erdogan", "bakan", "president"], ["asgari ucret", "emekli", "maas"],
+          ["faiz", "enflasyon", "merkez bankasi"], ["savas", "war", "ateskes", "ceasefire"]]
+NOISE = re.compile(r"cekilis|kupon|sponsorlu|reklam|advertorial|en iyi \d+|burc|astroloji|hisse tavsiye|mac ozeti|canli izle"
+                   r"|hangi kanalda|saat kacta|ne zaman bitecek|kimdir|kac yasinda|listemiz")
+# Androdom Radar'dan: fiziksel ürün fırsatı = ürün + teklif sinyali
+PROMO_PRODUCT = re.compile(r"\b(phones?|smartphones?|iphones?|pixel|macbooks?|ipads?|galaxy|laptops?|tablets?|monitors?|tvs?|ssd"
+                           r"|headphones?|earbuds?|consoles?|telefon\w*|kulaklik\w*|akilli saat\w*|televizyon\w*|bilgisayar\w*"
+                           r"|monitor\w*|klavye\w*|konsol\w*|robot supurge\w*)\b")
+PROMO_OFFER = re.compile(r"\b(discount\w*|on sale|cashback|coupon\w*|indirim\w*|kupon\w*|en dusuk fiyat|price (drop|cut)"
+                         r"|record[ -]low|all[ -]time low|firsat\w*|kampanya\w*)\b|\b\d+\s*% off\b|\bdeals?\b")
+JUNK = re.compile(r"mi oldu\?|nerede oldu|son depremler|burc yorum|gunluk burc|namaz vakti|hava durumu \d|sansli numara"
+                  r"|cekilis sonuc|ruya(da| tabiri)")
+DUNYA_KW = ["abd", "rusya", "ukrayna", "israil", "gazze", "iran", "cin ", "avrupa birligi", "nato", "trump", "putin",
+            "almanya", "fransa", "ingiltere", "suriye", "irak", "beyaz saray", "kremlin", "washington", "lubnan", "yunanistan"]
+TURKEY_WORDS = ["turkiye", "turkey", "turkish", "ankara", "istanbul", "erdogan", "izmir", "tbmm"]
+VER = [("iphone", r"^\d{1,3}$"), ("galaxy", r"^s\d{2,3}$"), ("android", r"^\d{1,3}$"), ("gta", r"^(\d{1,2}|vi)$"),
+       ("pixel", r"^\d{1,2}[a-z]?$"), ("ps", r"^\d$"), ("windows", r"^\d{1,2}$")]
+
+
+def versions(title):
+    w = words(title)
+    return {a + w[i + 1] for a, m in VER for i, x in enumerate(w[:-1]) if x == a and re.match(m, w[i + 1])}
+
+
+def importance(its, now):
+    srcs = {x["source"] for x in its}
+    gen = len([s for s in srcs if s not in SOURCE_TYPE])
+    typed = len(srcs) - gen
+    text = fold(" ".join(x["title"] + " " + x["summary"] for x in its[:3]))
+    tk = set(re.findall(r"[a-z0-9]+", text))
+    imp = sum(any((p in text) if " " in p else (p in tk) for p in g) for g in IMPACT)
+    lead = fold(its[0]["title"])
+    noise = bool(NOISE.search(lead)) or bool(PROMO_PRODUCT.search(lead) and PROMO_OFFER.search(lead))
+    age = max(0, (now - max(x["time"] for x in its)) / 3600)
+    brk = any(x["breaking"] for x in its)
+    return round(3 * math.log1p(gen + 0.5 * typed) + 0.8 * imp + 2 * math.exp(-age / 12) + brk - 4 * noise, 2), gen
+
+
+# ---------- kümeleme: IDF ağırlıklı örtüşme ----------
+def cluster(items):
+    df = collections.Counter()
+    for it in items:
+        df.update(it["tok"])
+    N = len(items) + 1
+    idf = {t: math.log(N / (c + 1)) for t, c in df.items()}
+    mass = lambda ts: sum(idf.get(t, 0) for t in ts)
+    stories, index = [], collections.defaultdict(set)
+    for it in sorted(items, key=lambda x: -x["time"]):
+        cand = set()
+        for t in it["tok"]:
+            cand |= index[t]
+        best = None
+        m_it = mass(it["tok"])
+        for si in cand:
+            s = stories[si]
+            if abs(s["time"] - it["time"]) > 18 * 3600 or it["source"] in s["srcs"]:
+                continue
+            if it["ver"] and s["ver"] and not (it["ver"] & s["ver"]):
+                continue
+            sc = 0
+            for y in s["items"]:
+                sh = it["tok"] & y["tok"]
+                if len(sh) < 2:
+                    continue
+                shm = mass(sh)
+                if shm < 10:
+                    continue
+                m_y = mass(y["tok"])
+                if shm < 0.3 * max(m_it, m_y):   # ortak kısım uzun başlığın da en az %30'u olsun
+                    continue
+                sc = max(sc, shm / max(1e-9, min(m_it, m_y)))
+            if sc >= 0.45 and (best is None or sc > best[0]):
+                best = (sc, si)
+        if best:
+            s = stories[best[1]]
+            s["items"].append(it); s["srcs"].add(it["source"]); s["ver"] |= it["ver"]
+            si = best[1]
+        else:
+            stories.append({"items": [it], "time": it["time"], "srcs": {it["source"]}, "ver": set(it["ver"])})
+            si = len(stories) - 1
+        for t in it["tok"]:
+            index[t].add(si)
+    return stories
+
+
+def link_topics(stories):
+    """Aynı konunun farklı gelişmelerini bağlar (ör. asgari ücret 1. ve 2. toplantı).
+    Ölçüt: aynı kategori, 48 saat içinde, ortak nadir kelime kütlesi ≥12 ve küçük başlığın ≥%40'ı."""
+    df = collections.Counter()
+    for s in stories:
+        df.update(s["_tok"])
+    N = len(stories) + 1
+    idf = {t: math.log(N / (c + 1)) for t, c in df.items()}
+    mass = lambda ts: sum(idf[t] for t in ts)
+    par = list(range(len(stories)))
+    def find(i):
+        while par[i] != i:
+            par[i] = par[par[i]]; i = par[i]
+        return i
+    index = collections.defaultdict(list)
+    for i, s in enumerate(stories):
+        for t in s["_tok"]:
+            index[t].append(i)
+    for i, s in enumerate(stories):
+        cand = {j for t in s["_tok"] if idf[t] > 3 for j in index[t] if j > i}
+        for j in cand:
+            o = stories[j]
+            if o["cat"] != s["cat"] or abs(s["last"] - o["last"]) > 48 * 3600:
+                continue
+            sh = s["_tok"] & o["_tok"]
+            if len(sh) < 2:
+                continue
+            m = mass(sh)
+            if m >= 12 and m >= 0.4 * min(mass(s["_tok"]), mass(o["_tok"])):
+                par[find(i)] = find(j)
+    groups = collections.defaultdict(list)
+    for i in range(len(stories)):
+        groups[find(i)].append(stories[i])
+    for g in groups.values():
+        if len(g) > 1:
+            head = max(g, key=lambda s: s["score"])["id"]
+            for s in g:
+                s["topic"] = head
+                s["topicN"] = len(g)
+
+
+def match_follow(s, follows):
+    text = " " + fold(" ".join([s["title"], s["summary"]] + [x["title"] for x in s["sources"]])) + " "
+    return [k for k in follows if re.search(r"\b" + re.escape(fold(k).strip()), text)]
+
+
+def main():
+    args = set(sys.argv[1:])
+    os.makedirs(CACHE, exist_ok=True)
+    now = int(time.time())
+    try:
+        state = json.load(open(STATE))
+    except Exception:
+        state = {}
+    try:
+        old = json.load(open(OUT))
+    except Exception:
+        old = {}
+    try:
+        ayar = json.load(open(os.path.join(CACHE, "ayar.json")))
+    except Exception:
+        ayar = {}
+    off = set(ayar.get("kapali", []))
+    global KEEP_HOURS
+    try:
+        KEEP_HOURS = max(6, min(168, int(ayar.get("saklama", KEEP_HOURS))))
+    except Exception:
+        pass
+    # Elle eklenen kaynaklar (haber-kaynak): genel olanın kategorisini model bulur, alan siteleri sabit
+    for k in ayar.get("ozel", []):
+        if isinstance(k, dict) and k.get("url") and k.get("ad"):
+            tur = k.get("tur") if k.get("tur") in TYPE_NAMES else "genel"
+            FEEDS.append((k["ad"], k.get("bolge"), None, k["url"]))
+            OZEL.add(k["ad"])
+            if str(k.get("tur", "")).startswith("k_"):
+                OZEL_KAT.setdefault(k["ad"], set()).add(k["tur"])
+            if tur != "genel":
+                SOURCE_TYPE.setdefault(k["ad"], tur)
+
+    todo = [f for f in FEEDS if f[0] not in off] + [MANSET]
+    ex = ThreadPoolExecutor(max_workers=16)
+    futs = {ex.submit(fetch, f): f for f in todo}
+    done, late = wait(futs, timeout=TOTAL_DEADLINE)
+    results = [f.result() for f in done] + [(futs[f], [], "zaman aşımı") for f in late]
+    ex.shutdown(wait=False, cancel_futures=True)
+
+    errors, raw, manset = [], [], []
+    for (name, region, cat, url), items, err in results:
+        if err:
+            errors.append(f"{name}: {err}")
+        for d in items:
+            title = clean(d.get("title"), 200)
+            link = (d.get("link") or d.get("guid") or "").strip()
+            if not title or not link:
+                continue
+            if cat == "manset":
+                manset.append(ktoks(title)); continue
+            t = ptime(d) or now
+            # CNN Türk Türkiye saatini "GMT" diye yazar (2026-12-09'da görüldü): 3 saat geri al.
+            if name in TR_AS_GMT and re.search(r"(GMT|UTC|\+0000|Z)\s*$", d.get("pubDate") or d.get("published") or ""):
+                t -= 3 * 3600
+            t = min(t, now)
+            if t < now - KEEP_HOURS * 3600 or JUNK.search(fold(title)):
+                continue
+            summary = clean(d.get("description") or d.get("summary"), 260)
+            if fold(summary).startswith(fold(title)[:40]):
+                summary = summary[len(title):].strip(" -–:") if len(summary) > len(title) + 20 else ""
+            breaking = fold(title).lstrip(" |").startswith("son dakika")
+            title = re.sub(r"^\s*(son dak[iı]ka|SON DAKİKA)\s*[:|!\-–.]*\s*", "", title, flags=re.I)
+            if not title:
+                continue
+            label = SOURCE_TYPE.get(name) or (cat if cat in CATS else None)
+            raw.append({"title": title, "summary": summary, "link": link, "time": t, "label": label,
+                        "region0": region, "source": name, "breaking": breaking, "hot": cat == "son",
+                        "rsscats": d.get("cats", [])})
+
+    # Aynı bağlantı birden çok akışta: etiketleri birleştir (özel kategori gündemden önce gelir)
+    byl = {}
+    for it in sorted(raw, key=lambda x: x["time"]):
+        k = it["link"]
+        if k in byl:
+            o = byl[k]
+            o["breaking"] |= it["breaking"]; o["hot"] |= it["hot"]
+            if it["label"] and (o["label"] in (None, "gundem")):
+                o["label"] = it["label"]
+            if it["region0"] == "dunya":
+                o["region0"] = "dunya"
+        else:
+            byl[k] = it
+    items = list(byl.values())
+
+    # Model: biriken etiketli derlemden eğit, bu turun etiketlilerini ekle
+    try:
+        corpus = json.load(open(CORPUS))
+    except Exception:
+        corpus = []
+    known = {d["k"] for d in corpus}
+    for it in items:
+        if it["label"] and it["link"] not in known:
+            corpus.append({"t": it["title"], "s": it["summary"], "l": it["label"], "k": it["link"], "time": it["time"]})
+    corpus = sorted(corpus, key=lambda d: -d.get("time", 0))[:CORPUS_MAX]
+    model = Model(corpus)
+
+    for it in items:
+        if it["label"]:
+            it["cat"], it["conf"], it["w"] = it["label"], 99, 1.0
+        else:
+            it["cat"], it["conf"] = model.predict(it["title"], it["summary"], it["rsscats"])
+            it["w"] = 0.6
+        ff = fold(" " + it["title"] + " " + it["summary"] + " ")
+        if it["region0"]:
+            it["region"] = it["region0"]
+        elif it["cat"] == "dunya" or (has(ff, DUNYA_KW) and not has(ff, TURKEY_WORDS)):
+            it["region"] = "dunya"
+        else:
+            it["region"] = "tr"
+        it["tok"] = ktoks(it["title"])
+        it["ver"] = versions(it["title"])
+
+    stories = cluster(items)
+
+    out_stories = []
+    for s in stories:
+        its = sorted(s["items"], key=lambda x: x["time"])
+        votes = collections.Counter()
+        for x in its:
+            votes[x["cat"]] += x["w"]
+        cat = votes.most_common(1)[0][0]
+        region = "dunya" if sum(x["region"] == "dunya" for x in its) * 2 > len(its) else "tr"
+        if region == "dunya" and cat == "gundem":
+            cat = "dunya"
+        lead = max(its, key=lambda x: (len(x["summary"]) > 0, x["source"] not in SOURCE_TYPE, -x["time"]))
+        score, gen = importance(its, now)
+        srcs = list({x["source"]: x for x in its}.values())
+        out_stories.append({
+            "id": hashlib.sha1(lead["link"].encode()).hexdigest()[:12],
+            "title": lead["title"], "summary": lead["summary"], "link": lead["link"],
+            "time": its[0]["time"], "last": its[-1]["time"], "cat": cat, "region": region,
+            "breaking": any(x["breaking"] for x in its) or len({x["source"] for x in its if x["hot"]}) >= 2,
+            "n": len(srcs), "gen": gen, "score": score,
+            "auto": all(x["w"] < 1 for x in its),
+            "sources": [{"name": x["source"], "title": clean(x["title"], 140), "link": x["link"], "time": x["time"]} for x in srcs][:6],
+            "_tok": set().union(*[x["tok"] for x in its]),
+        })
+
+    # Kimlik sürekliliği: önceki çalıştırmadaki kimliği koru (aynı bağlantı)
+    prev_ids = {x["link"]: s["id"] for s in old.get("stories", []) for x in s.get("sources", [])}
+    for s in out_stories:
+        for x in s["sources"]:
+            if x["link"] in prev_ids:
+                s["id"] = prev_ids[x["link"]]
+                break
+
+    link_topics(out_stories)
+    # Broa'nın kendi kategorileri: anahtar kelime ya da o kategoriye bağlanan kaynak; haber ana kategorisinde de kalır
+    kats = [k for k in ayar.get("kategoriler", []) if isinstance(k, dict) and str(k.get("key", "")).startswith("k_")]
+    for s in out_stories:
+        text = " " + fold(" ".join([s["title"], s["summary"]] + [x["title"] for x in s["sources"]])) + " "
+        names = {x["name"] for x in s["sources"]}
+        ek = [k["key"] for k in kats
+              if any(re.search(r"\b" + re.escape(fold(w).strip()), text) for w in k.get("kelimeler", []) if str(w).strip())
+              or any(k["key"] in OZEL_KAT.get(n, ()) for n in names)]
+        if ek:
+            s["ek"] = ek
+    cats_out = dict(CATS, **{k["key"]: k.get("ad", k["key"]) for k in kats})
+
+    follows = [k for k in ayar.get("takip", []) if isinstance(k, str) and k.strip()]
+    for s in out_stories:
+        m = match_follow(s, follows)
+        if m:
+            s["takip"] = m
+        # arama anahtarı: sadeleştirilmiş başlıklar + kaynak adları
+        s["k"] = fold(" ".join([s["title"]] + [x["name"] for x in s["sources"]]))
+
+    # Algoritma karnesi: son 24 saatin en önemli 10 hikâyesinden kaçı TRT manşetinde
+    recent = sorted([s for s in out_stories if now - s["last"] < 86400], key=lambda s: -s["score"])
+    def in_manset(s):
+        return any(len(s["_tok"] & m) >= 3 and len(s["_tok"] & m) / min(len(m), len(s["_tok"]) or 1) >= 0.5 for m in manset)
+    if manset and recent:
+        hit = sum(in_manset(s) for s in recent[:10])
+        karne = state.get("karne", [])[-299:] + [{"t": now, "p10": hit}]
+        state["karne"] = karne
+    for s in out_stories:
+        s.pop("_tok", None)
+
+    # Kategori başına en yeni 130 hikâye: seyrek kategoriler (kültür, sağlık) yoğunların altında kaybolmasın,
+    # news.json 1 MB'ı (uygulamanın okuma sınırı) aşmasın
+    out_stories.sort(key=lambda s: -s["last"])
+    per = collections.Counter(); kept = []
+    for s in out_stories:
+        if per[s["cat"]] < 130:
+            per[s["cat"]] += 1; kept.append(s)
+    out_stories = kept
+    byid = {s["id"]: s for s in out_stories}
+
+    # Sabah bülteni: dün 00:00'dan şimdiye, öneme göre
+    today = datetime.now(TZ).date()
+    morning = old.get("morning") or {}
+    if "--morning" in args or morning.get("date") != today.isoformat():
+        start = int(datetime.combine(today - timedelta(days=1), datetime.min.time(), TZ).timestamp())
+        pool, seen_topic = [], set()
+        for s in sorted([s for s in out_stories if s["last"] >= start], key=lambda s: -s["score"]):
+            t = s.get("topic")
+            if t and t in seen_topic:
+                continue   # aynı konunun ikinci gelişmesi bültende tekrar etmesin
+            if t:
+                seen_topic.add(t)
+            pool.append(s)
+        bycat = {}
+        for c in CATS:
+            cs = [s["id"] for s in pool if s["cat"] == c][:6]
+            if cs:
+                bycat[c] = cs
+        top = [s["id"] for s in pool[:8]]
+        morning = {"date": today.isoformat(), "generated": now, "since": start, "top": top, "cats": bycat}
+        if "--morning" in args and "--quiet" not in args and datetime.now(TZ).hour < 12:
+            text = "\n".join("• " + byid[i]["title"] for i in top[:3] if i in byid)
+            notify("Sabah bülteni hazır", text or "Dünden bu yana derlenen haberler")
+
+    # Son dakika bildirimleri
+    notified = set(state.get("notified", []))
+    first_run = "notified" not in state
+    fresh = [s for s in out_stories if now - s["time"] < 3 * 3600 and s["id"] not in notified
+             and (s["breaking"] or s["gen"] >= 3)]
+    fresh.sort(key=lambda s: -s["score"])
+    hour = datetime.now(TZ).hour
+    if "--notify" in args and not first_run and not (hour >= 23 or hour < 7) and fresh:
+        pick = fresh[:3]
+        if len(pick) == 1:
+            notify("Son dakika · " + pick[0]["sources"][0]["name"], pick[0]["title"])
+        else:
+            notify(f"{len(fresh)} yeni gelişme", "\n".join("• " + s["title"] for s in pick))
+    notified |= {s["id"] for s in fresh}
+    # Takip listesi: eşleşen yeni haberler (son dakika olmasa da)
+    fnot = set(state.get("follow_notified", []))
+    ffresh = [s for s in out_stories if s.get("takip") and s["id"] not in fnot and s["id"] not in {x["id"] for x in fresh}
+              and now - s["time"] < 6 * 3600]
+    ffresh.sort(key=lambda s: -s["score"])
+    first_follow = "follow_notified" not in state
+    if "--notify" in args and not first_follow and not (hour >= 23 or hour < 7) and ffresh:
+        kws = sorted({k for s in ffresh for k in s["takip"]})
+        if len(ffresh) == 1:
+            notify("Takip · " + ", ".join(kws), ffresh[0]["title"])
+        else:
+            notify(f"Takip · {', '.join(kws)}: {len(ffresh)} haber", "\n".join("• " + s["title"] for s in ffresh[:3]))
+    fnot |= {s["id"] for s in ffresh}
+    state["follow_notified"] = [i for i in fnot if i in byid]
+    state["notified"] = [i for i in notified if i in byid]
+    state["last_run"] = now
+
+    k = state.get("karne", [])
+    week = [x["p10"] for x in k if now - x["t"] < 7 * 86400]
+    out = {"updated": now, "errors": errors,
+           "sources": [{"name": n, "tur": SOURCE_TYPE.get(n, "genel"), "on": n not in off,
+                        "dunya": all(f[1] == "dunya" for f in FEEDS if f[0] == n), "ozel": n in OZEL,
+                        "urls": [f[3] for f in FEEDS if f[0] == n] if n in OZEL else None}
+                       for n in dict.fromkeys(f[0] for f in FEEDS)],
+           "types": TYPE_NAMES, "cats": cats_out, "mycats": [k["key"] for k in kats], "morning": morning,
+           "algo": {"corpus": len(corpus), "p10": k[-1]["p10"] if k else None,
+                    "p10week": round(sum(week) / len(week), 1) if week else None, "runs": len(week)},
+           "stories": out_stories}
+    # Yer sınırı: önce öğrenme derlemi, sonra en eski haberler kısalır
+    others = dir_size(CACHE, skip={OUT, CORPUS}) + dir_size(os.path.expanduser("~/.local/share/haber"))
+    budget = DISK_MB * 1_000_000 - others - 300_000
+    js = lambda x: json.dumps(x, ensure_ascii=False, separators=(",", ":"))
+    ntext, ctext = js(out), js(corpus)
+    while len(ntext.encode()) + len(ctext.encode()) > budget:
+        if len(corpus) > CORPUS_MIN:
+            corpus = corpus[:max(CORPUS_MIN, int(len(corpus) * 0.8))]
+            ctext = js(corpus)
+        elif len(out["stories"]) > 50:
+            out["stories"] = sorted(out["stories"], key=lambda x: -x["time"])[:int(len(out["stories"]) * 0.8)]
+            ntext = js(out)
+        else:
+            break
+    out["disk"] = {"used": others + len(ntext.encode()) + len(ctext.encode()), "max": DISK_MB * 1_000_000,
+                   "keep": KEEP_HOURS}
+    ntext = js(out)
+    with open(OUT + ".tmp", "w") as f:
+        f.write(ntext)
+    os.replace(OUT + ".tmp", OUT)
+    with open(CORPUS + ".tmp", "w") as f:
+        f.write(ctext)
+    os.replace(CORPUS + ".tmp", CORPUS)
+    json.dump(state, open(STATE, "w"))
+    print(f"{len(out_stories)} haber, {len(errors)} kaynak hatası, derlem {len(corpus)}, {time.time() - now:.1f} sn")
+
+
+def dir_size(d, skip=()):
+    n = 0
+    for root, _, files in os.walk(d):
+        for f in files:
+            p = os.path.join(root, f)
+            if p not in skip and not p.endswith(".tmp"):
+                try:
+                    n += os.path.getsize(p)
+                except OSError:
+                    pass
+    return n
+
+
+def notify(title, text):
+    try:
+        subprocess.run(["omalauncher", "notify", title, text], timeout=10)
+    except Exception:
+        pass
+
+
+if __name__ == "__main__":
+    os.makedirs(CACHE, exist_ok=True)
+    lock = open(os.path.join(CACHE, ".lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print("başka bir tarama sürüyor"); sys.exit(0)
+    main()
+    sys.stdout.flush()
+    os._exit(0)  # geciken akış iş parçacıklarını bekleme

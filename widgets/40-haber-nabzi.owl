@@ -1,0 +1,154 @@
+widget "Haber nabzı" {
+  meta { description: "Türk ve dünya gündeminden son gelişmeler; sabah bülteni ve gün içi bildirimleri tetikler. Dokununca Haberler uygulaması açılır."; version: "1.1"; owl: 24 }
+  page: 1
+  order: 20
+  size: 6x2
+  minSize: 2x1
+  requires { pacman: ["python", "util-linux"] }
+
+  // Veriyi ~/.local/bin/haber-topla toplar; Haberler uygulaması (haberler.owl) aynı dosyayı okur.
+  source data = file("~/.cache/haber/news.json") json
+  source ayar = file("~/.cache/haber/ayar.json") json
+  source now = clock every 1m
+  source d = android.drawer
+
+  // Arka plan zamanlayıcıları: `at` sayfa ekranda değilken de çalışır
+  state nextCheck = 0 persist
+  state nextMorning = 0 persist
+  state out = null
+
+  let sabah = ayar.sabah ?? "07:30"
+  let iv = (ayar.aralik ?? 30) * 60
+  let bildirim = ayar.bildirim ?? true
+  let app = first((d.apps ?? []).filter(a => a.kind == "owl" && a.name == "Haberler"))
+  let stories = (data.stories ?? []).sortBy(s => -s.time)
+  let hot = stories.filter(s => s.breaking || s.n >= 3).sortBy(s => -s.time)
+  let pool = len(hot) >= 3 ? hot : stories
+  let top = first(stories.filter(s => s.breaking).take(1)) ?? first(pool.sortBy(s => -(s.score ?? 0)).take(1))
+  let rest = pool.filter(s => top == null || s.id != top.id)
+  let breakingN = count(stories, s => s.breaking && (now ?? 0) - s.time < 6 * 3600)
+
+  // Boyuta göre biçim (dp): şerit, dar, liste, manşet
+  let W = tileWidth ?? 360
+  let H = tileHeight ?? 130
+  let bicim = H < 110 ? "serit" : W < 230 ? "dar" : H >= 250 ? "manset" : "liste"
+  let catColor = {gundem: "#E5484D", dunya: "#3B82F6", ekonomi: "#E0A82E", spor: "#30A46C", bilim: "#8E4EC6", saglik: "#12A594", kultur: "#D6409F"}
+  // Dil: ayar.dil "oto" (telefon Türkçeyse Türkçe, değilse İngilizce), "tr" ya da "en"; Haberler ayarlarından seçilir
+  let L = (ayar.dil ?? "oto") == "oto" ? (lang() == "tr" ? "tr" : "en") : ayar.dil
+  let tr = L == "tr"
+  let catEn = {gundem: "Top stories", dunya: "World", ekonomi: "Business", spor: "Sports", bilim: "Science & Tech", saglik: "Health", kultur: "Culture & Arts"}
+  let catName = tr ? (data.cats ?? {}) : catEn
+  let topKaynak = top == null ? "" : top.n > 1 ? (tr ? "${top.n} kaynak" : "${top.n} sources") : top.sources[0].name
+
+  on now first {
+    if nextCheck == 0 || nextCheck < value - 6 * 3600 { nextCheck = value + 30 }
+    if nextMorning == 0 || nextMorning < value - 86400 {
+      let t = parseTime(sabah, "HH:mm")
+      nextMorning = t > value ? t : t + 86400
+    }
+  }
+  on sabah {
+    let t = parseTime(value, "HH:mm")
+    nextMorning = t > now ? t : t + 86400
+  }
+  on iv { nextCheck = now + 60 }
+
+  at nextCheck {
+    out = run(bildirim ? "setsid -f ~/.local/bin/haber-topla --notify >/dev/null 2>&1" : "setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1")
+    nextCheck = max(nextCheck + iv, (now ?? 0) + 300)
+  }
+  at nextMorning {
+    out = run("setsid -f ~/.local/bin/haber-topla --morning" + (bildirim ? " --notify" : "") + " >/dev/null 2>&1")
+    nextMorning = nextMorning + 86400
+  }
+
+  onTap: { if app != null { open(app.key) } }
+
+  component Satir(s, saat) {
+    Row {
+      gap: 8; align: center
+      Box { width: 3; height: 16; radius: 2; background: catColor[s.cat] ?? accent }
+      Text { text: s.title; style: small; maxLines: 1; weight: 1 }
+      if s.n > 1 { Text { text: "${s.n}"; style: label; bold: true; color: s.breaking ? "#E5484D" : muted } }
+      if saat { Text { text: fmtTime(s.time, "HH:mm", null, L); style: label; color: muted } }
+    }
+  }
+
+  component Ust(kisa) {
+    Row {
+      gap: 6; align: center
+      Text { text: "●"; style: label; color: breakingN > 0 ? "#E5484D" : muted }
+      if W >= 150 {
+        Text { text: kisa ? (tr ? "HABER" : "NEWS") : (tr ? "HABER NABZI" : "NEWS PULSE"); style: label; bold: true; color: muted; maxLines: 1 }
+      }
+      Spacer { weight: 1 }
+      Text {
+        text: data == null ? "…" : breakingN > 0 && kisa ? (tr ? "${breakingN} son dk" : "${breakingN} breaking") : kisa ? fmtTime(data.updated, "HH:mm", null, L) : "${fmtTime(data.updated, 'HH:mm', null, L)} · ${len(stories)} ${tr ? 'haber' : 'stories'}"
+        style: label; color: breakingN > 0 && kisa ? "#E5484D" : muted; maxLines: 1
+      }
+    }
+  }
+
+  if data == null || top == null {
+    Column {
+      gap: 6
+      Ust { kisa: W < 230 }
+      Text { text: tr ? "İlk tarama birazdan başlayacak. Haberler uygulamasında ↻ ile hemen başlatabilirsin." : "The first scan starts shortly. Tap ↻ in the News app to start it now."; style: small; color: muted; maxLines: 3 }
+    }
+  } else if bicim == "serit" {
+    // Tek sıra yükseklik: en önemli haber, kayan yazı gibi
+    Row {
+      gap: 8; align: center; fill: true
+      Box { width: 4; height: 30; radius: 2; background: top.breaking ? "#E5484D" : catColor[top.cat] ?? accent }
+      Column {
+        gap: 0; weight: 1
+        Text { text: top.title; style: small; bold: true; maxLines: W < 230 ? 2 : 1 }
+        if W >= 230 {
+          Text { text: "${top.breaking ? (tr ? 'SON DAKİKA · ' : 'BREAKING · ') : ''}${topKaynak} · ${fmtTime(top.time, 'HH:mm', null, L)}"; style: label; color: top.breaking ? "#E5484D" : muted; maxLines: 1 }
+        }
+      }
+    }
+  } else if bicim == "dar" {
+    // Dar kutu: başlık satırları alt alta, iki satıra kadar
+    Column {
+      gap: 6
+      Ust { kisa: true }
+      Text { text: top.title; style: small; bold: true; maxLines: H < 170 ? max(2, floor((H - 45) / 17)) : 4; color: top.breaking ? "#E5484D" : foreground }
+      for s in rest.take(max(0, floor((H - 115) / 40))) key s.id {
+        Row {
+          gap: 6
+          Box { width: 3; height: 32; radius: 2; background: catColor[s.cat] ?? accent }
+          Text { text: s.title; style: label; maxLines: 2; weight: 1 }
+        }
+      }
+    }
+  } else if bicim == "manset" {
+    // Büyük kutu: manşet haberi özetiyle, altında liste
+    Column {
+      gap: 8
+      Ust { kisa: false }
+      Row {
+        gap: 6; align: center
+        Text { text: top.breaking ? (tr ? "SON DAKİKA" : "BREAKING") : upper(catName[top.cat] ?? catName.gundem ?? ""); style: label; bold: true; color: background; background: top.breaking ? "#E5484D" : catColor[top.cat] ?? accent; padding: [6, 2]; radius: 4 * corners }
+        Text { text: "${topKaynak} · ${fmtTime(top.time, 'HH:mm', null, L)}"; style: label; color: muted; maxLines: 1 }
+      }
+      Text { text: top.title; style: body; bold: true; maxLines: 3 }
+      if top.summary != "" && H >= 330 {
+        Text { text: top.summary; style: small; color: muted; maxLines: H >= 420 ? 3 : 2 }
+      }
+      Box { height: 1; background: alpha(foreground, 0.1) }
+      for s in rest.take(max(1, floor((H - (top.summary != "" && H >= 330 ? 165 : 115)) / 25))) key s.id {
+        Satir { s: s; saat: W >= 300 }
+      }
+    }
+  } else {
+    // Orta, geniş kutu: liste
+    Column {
+      gap: 6
+      Ust { kisa: W < 300 }
+      for s in pool.take(max(1, floor((H - 40) / 25))) key s.id {
+        Satir { s: s; saat: W >= 300 }
+      }
+    }
+  }
+}

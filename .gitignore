@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Çalışma anı verisi (~/.cache/haber kopyalanırsa)
+news.json
+corpus.json
+state.json
+ayar.json
+.lock
+*.tmp
+
+# owl-check önizlemeleri
+.preview/
+
+# Yedekler ve deney düzeneği
+*.bak
+*.v1
+deney/
+
+# Editör ve sistem
+.vscode/
+.idea/
+*.swp
+.DS_Store
