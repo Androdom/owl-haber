@@ -127,7 +127,11 @@ SHORT = {"ea", "ai", "5g", "vi", "ab", "bm", "f1", "ev", "ak"}
 # Kümelemede anlam taşımayan kalıp fiiller/sözler: "sona erdi", "belli oldu" iki ayrı olayı birleştirmesin
 GENERIC = set("""sona erdi belli aciklandi acikladi basladi baslad geldi verdi yapti etti edildi oldu olacak
 olur gore uzere hakkinda iliskin yonelik karar kararı aciklama gelisme flas iste neler nedir nasil var yok
-dikkat cekti uyardi tepki gundem""".split())
+dikkat cekti uyardi tepki gundem
+ocak subat mart nisan mayis haziran temmuz agusto eylul ekim kasim aralik
+pazart sali carsam persem cuma cumart pazar bugun""".split())
+# Kümelemede tarih: "10 Aralık 2026" başlıklı ayrı sayfalar (karikatür, döviz kuru) birleşmesin
+YEAR = re.compile(r"^(19|20)\d\d$")
 
 # ---------- metin ----------
 def fold(s):
@@ -157,7 +161,35 @@ def toks(text, stem=5):
 
 def ktoks(text):
     """Kümeleme belirteçleri: kök6; sayılar ve anlamlı kısaltmalar korunur (Androdom Radar'dan)."""
-    return {w[:6] for w in words(text) if (len(w) > 2 or w.isdigit() or w in SHORT) and w not in STOP and w not in GENERIC}
+    return {w[:6] for w in words(text) if (len(w) > 2 or w.isdigit() or w in SHORT) and w not in STOP
+            and w[:6] not in GENERIC and w not in GENERIC and not YEAR.match(w)}
+
+
+EN_HINT = set("""the of to for and is are was were with from that this after over says said its how why what who will
+has have can could may new more than into about amid""".split())
+EN_WEAK = set("in on at by as a an".split())
+EN_SOURCES = {"NYT", "BBC World", "BBC Tech", "NPR", "Al Jazeera", "France 24", "DW", "The Verge", "Ars Technica", "Engadget"}
+
+
+def item_lang(x):
+    return "en" if x["source"] in EN_SOURCES else lang_of(x["title"])
+
+
+def lang_of(title):
+    """Başlığın dili: Türkçe harf varsa ya da İngilizce işaret sözcük yoksa "tr"."""
+    if re.search(r"[çğıöşüÇĞİÖŞÜ]", title):
+        return "tr"
+    if re.search(r"[’']s\b", title):
+        return "en"
+    raw = re.findall(r"[A-Za-z]+", title)
+    w = [x.lower() for x in raw]
+    if len(w) < 3:
+        return "tr"
+    if sum(x in EN_HINT for x in w) >= 1 or sum(x in EN_WEAK for x in w) >= 2:
+        return "en"
+    # NYT gibi Başlık Biçimi: sözcüklerin çoğu büyük harfle başlar
+    big = [x for x in raw if len(x) > 3]
+    return "en" if len(big) >= 4 and sum(x[0].isupper() for x in big) >= 0.8 * len(big) else "tr"
 
 
 def has(f, ws):
@@ -167,22 +199,26 @@ def has(f, ws):
 # ---------- akış okuma ----------
 def fetch(feed):
     name, region, cat, url = feed
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) Haberler/2.0"})
-        start = time.monotonic()
-        buf = bytearray()
-        with urllib.request.urlopen(req, timeout=8) as r:
-            while len(buf) < 3_000_000:
-                chunk = r.read(65536)
-                if not chunk:
-                    break
-                buf += chunk
-                if time.monotonic() - start > FEED_DEADLINE:
-                    raise TimeoutError("akış çok yavaş")
-        data = bytes(buf)
-        root = ET.fromstring(data)
-    except Exception as e:
-        return feed, [], str(e)[:80]
+    t0 = time.monotonic()
+    for attempt in (1, 2):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Linux; Android 14) Haberler/2.0"})
+            start = time.monotonic()
+            buf = bytearray()
+            with urllib.request.urlopen(req, timeout=8) as r:
+                while len(buf) < 3_000_000:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    if time.monotonic() - start > FEED_DEADLINE:
+                        raise TimeoutError("akış çok yavaş")
+            root = ET.fromstring(bytes(buf))
+            break
+        except Exception as e:
+            # Telefonda TRT/NTV bağlantısı ara sıra el sıkışmada takılıyor: süre kaldıysa bir kez daha dene
+            if attempt == 2 or time.monotonic() - t0 > 10 or isinstance(e, ET.ParseError):
+                return feed, [], str(e)[:80]
     items = []
     for el in root.iter():
         tag = el.tag.split("}")[-1]
@@ -317,6 +353,8 @@ IMPACT = [["turkiye", "turk", "turkey"], ["zam"], ["fiyat", "ucret", "price"], [
           ["secim", "election"], ["cumhurbaskani", "erdogan", "bakan", "president"], ["asgari ucret", "emekli", "maas"],
           ["faiz", "enflasyon", "merkez bankasi"], ["savas", "war", "ateskes", "ceasefire"]]
 NOISE = re.compile(r"cekilis|kupon|sponsorlu|reklam|advertorial|en iyi \d+|burc|astroloji|hisse tavsiye|mac ozeti|canli izle"
+                   r"|dolar kac tl|dolar/tl bugun|euro ne kadar|doviz kurlari|altin fiyatlari|gram altin (kac|ne kadar|bugun)"
+                   r"|borsa gune|piyasalarda gun"
                    r"|hangi kanalda|saat kacta|ne zaman bitecek|kimdir|kac yasinda|listemiz")
 # Androdom Radar'dan: fiziksel ürün fırsatı = ürün + teklif sinyali
 PROMO_PRODUCT = re.compile(r"\b(phones?|smartphones?|iphones?|pixel|macbooks?|ipads?|galaxy|laptops?|tablets?|monitors?|tvs?|ssd"
@@ -325,7 +363,7 @@ PROMO_PRODUCT = re.compile(r"\b(phones?|smartphones?|iphones?|pixel|macbooks?|ip
 PROMO_OFFER = re.compile(r"\b(discount\w*|on sale|cashback|coupon\w*|indirim\w*|kupon\w*|en dusuk fiyat|price (drop|cut)"
                          r"|record[ -]low|all[ -]time low|firsat\w*|kampanya\w*)\b|\b\d+\s*% off\b|\bdeals?\b")
 JUNK = re.compile(r"mi oldu\?|nerede oldu|son depremler|burc yorum|gunluk burc|namaz vakti|hava durumu \d|sansli numara"
-                  r"|cekilis sonuc|ruya(da| tabiri)")
+                  r"|cekilis sonuc|ruya(da| tabiri)|cizgilik|karikatur")
 DUNYA_KW = ["abd", "rusya", "ukrayna", "israil", "gazze", "iran", "cin ", "avrupa birligi", "nato", "trump", "putin",
             "almanya", "fransa", "ingiltere", "suriye", "irak", "beyaz saray", "kremlin", "washington", "lubnan", "yunanistan"]
 TURKEY_WORDS = ["turkiye", "turkey", "turkish", "ankara", "istanbul", "erdogan", "izmir", "tbmm"]
@@ -501,9 +539,11 @@ def main():
             if name in TR_AS_GMT and re.search(r"(GMT|UTC|\+0000|Z)\s*$", d.get("pubDate") or d.get("published") or ""):
                 t -= 3 * 3600
             t = min(t, now)
-            if t < now - KEEP_HOURS * 3600 or JUNK.search(fold(title)):
+            if t < now - KEEP_HOURS * 3600 or JUNK.search(fold(title)) or "/cizerler/" in link:
                 continue
             summary = clean(d.get("description") or d.get("summary"), 260)
+            # "Son dakika haberi..." / "SON DAKİKA |" gibi kalıp girişler özette yer kaplamasın
+            summary = re.sub(r"^\s*(son dak[iı]ka|SON DAKİKA)( haberi?)?\s*[.…:|!\-–]*\s*", "", summary, flags=re.I)
             if fold(summary).startswith(fold(title)[:40]):
                 summary = summary[len(title):].strip(" -–:") if len(summary) > len(title) + 20 else ""
             breaking = fold(title).lstrip(" |").startswith("son dakika")
@@ -514,6 +554,13 @@ def main():
             raw.append({"title": title, "summary": summary, "link": link, "time": t, "label": label,
                         "region0": region, "source": name, "breaking": breaking, "hot": cat == "son",
                         "rsscats": d.get("cats", [])})
+
+    # Ağ yokken ya da takılmışken (telefon uykudan yeni uyanmış; 2026-12-10'da 62 akışın 61'i zaman aşımına düştü
+    # ve 683 haber 56'ya indi) eldeki haberleri ve bülteni silme: akışların %30'u okunamadıysa dosyaya dokunma
+    if old.get("stories") and (not raw or len(errors) >= 0.3 * len(results)):
+        if "--quiet" not in args:
+            print(f"{len(errors)}/{len(results)} akış okunamadı, eski veri korunuyor:", "; ".join(errors[:3]))
+        return
 
     # Aynı bağlantı birden çok akışta: etiketleri birleştir (özel kategori gündemden önce gelir)
     byl = {}
@@ -570,13 +617,17 @@ def main():
         region = "dunya" if sum(x["region"] == "dunya" for x in its) * 2 > len(its) else "tr"
         if region == "dunya" and cat == "gundem":
             cat = "dunya"
-        lead = max(its, key=lambda x: (len(x["summary"]) > 0, x["source"] not in SOURCE_TYPE, -x["time"]))
+        # Türkçe kaynağı olan haber Türkçe başlıkla görünsün
+        has_tr = any(item_lang(x) == "tr" for x in its)
+        lead = max(its, key=lambda x: (not has_tr or item_lang(x) == "tr", len(x["summary"]) > 0,
+                                       x["source"] not in SOURCE_TYPE, -x["time"]))
         score, gen = importance(its, now)
         srcs = list({x["source"]: x for x in its}.values())
         out_stories.append({
             "id": hashlib.sha1(lead["link"].encode()).hexdigest()[:12],
             "title": lead["title"], "summary": lead["summary"], "link": lead["link"],
             "time": its[0]["time"], "last": its[-1]["time"], "cat": cat, "region": region,
+            "lang": "tr" if has_tr else "en",
             "breaking": any(x["breaking"] for x in its) or len({x["source"] for x in its if x["hot"]}) >= 2,
             "n": len(srcs), "gen": gen, "score": score,
             "auto": all(x["w"] < 1 for x in its),
@@ -637,7 +688,10 @@ def main():
     # Sabah bülteni: dün 00:00'dan şimdiye, öneme göre
     today = datetime.now(TZ).date()
     morning = old.get("morning") or {}
-    if "--morning" in args or morning.get("date") != today.isoformat():
+    old_morning = morning
+    morning_was_empty = len(morning.get("top") or []) < 3
+    # Boş ya da eksik kalmış bülten (ağsız tarama) sonraki taramada yeniden derlenir
+    if "--morning" in args or morning.get("date") != today.isoformat() or len(morning.get("top") or []) < 3:
         start = int(datetime.combine(today - timedelta(days=1), datetime.min.time(), TZ).timestamp())
         pool, seen_topic = [], set()
         for s in sorted([s for s in out_stories if s["last"] >= start], key=lambda s: -s["score"]):
@@ -652,9 +706,11 @@ def main():
             cs = [s["id"] for s in pool if s["cat"] == c][:6]
             if cs:
                 bycat[c] = cs
-        top = [s["id"] for s in pool[:8]]
+        top = [s["id"] for s in pool[:12]]
         morning = {"date": today.isoformat(), "generated": now, "since": start, "top": top, "cats": bycat}
-        if "--morning" in args and "--quiet" not in args and datetime.now(TZ).hour < 12:
+        # Sabah taraması ağsız geçtiyse bildirim ilk dolu derlemede gelir
+        late = morning_was_empty and old_morning.get("date") == today.isoformat() and "--notify" in args
+        if ("--morning" in args or late) and "--quiet" not in args and datetime.now(TZ).hour < 12 and top:
             text = "\n".join("• " + byid[i]["title"] for i in top[:3] if i in byid)
             notify("Sabah bülteni hazır", text or "Dünden bu yana derlenen haberler")
 

@@ -54,13 +54,13 @@ app "Haberler" {
   let stories = data.stories ?? []
   let byId = groupBy(stories, s => s.id)
   let inRegion = stories.filter(s => region == "hepsi" || s.region == region)
-  let breaking = inRegion.filter(s => s.breaking || (s.gen ?? s.n) >= 3).sortBy(s => sirala == "onem" ? -(s.score ?? 0) : -s.time)
+  let breaking = inRegion.filter(s => (s.breaking || (s.gen ?? s.n) >= 3) && (now ?? 0) - s.time < 24 * 3600).sortBy(s => sirala == "onem" ? -(s.score ?? 0) : -s.time)
   let listed = inRegion.filter(s => cat == "hepsi" || s.cat == cat || contains(s.ek ?? [], cat))
   let story = open == null ? null : first(get(byId, open, [])) ?? first(kayitli.filter(k => k.id == open))
   let gelismeler = story == null || story.topic == null ? [] : stories.filter(s => s.topic == story.topic && s.id != story.id).sortBy(s => -s.time)
   let saved = story != null && any(kayitli, k => k.id == story.id)
   let m = data.morning ?? {}
-  let topStories = (m.top ?? []).map(i => first(get(byId, i, []))).filter(s => s != null && (region == "hepsi" || s.region == region))
+  let topAll = (m.top ?? []).map(i => first(get(byId, i, []))).filter(s => s != null && (region == "hepsi" || s.region == region))
   let sabah = ayar.sabah ?? "07:30"
   let sik = ayar.aralik ?? 30
   let bildirim = ayar.bildirim ?? true
@@ -72,6 +72,9 @@ app "Haberler" {
   // Dil: ayar.dil "oto" (telefon Türkçeyse Türkçe, değilse İngilizce), "tr" ya da "en"
   let dil = ayar.dil ?? "oto"
   let tr = (dil == "oto" ? (lang() == "tr" ? "tr" : "en") : dil) == "tr"
+  // Öne çıkanlar uygulamanın dilinde; yetmezse hepsi
+  let topDilde = topAll.filter(s => (s.lang ?? "tr") == (tr ? "tr" : "en"))
+  let topStories = len(topDilde) >= 3 ? topDilde : topAll
   let turler = tr ? [["genel", "Genel haber"], ["bilim", "Teknoloji"], ["ekonomi", "Ekonomi"], ["spor", "Spor"]] : [["genel", "General news"], ["bilim", "Technology"], ["ekonomi", "Business"], ["spor", "Sports"]]
   let turSec = turler + kategoriler.map(k => [k.key, k.ad])
   let stiller = tr ? [["kart", "Kart"], ["kompakt", "Kompakt"], ["manset", "Manşet"], ["izgara", "Izgara"]] : [["kart", "Card"], ["kompakt", "Compact"], ["manset", "Headline"], ["izgara", "Grid"]]
@@ -110,7 +113,7 @@ app "Haberler" {
       }
       Column {
         gap: 1; weight: 1
-        Text { text: s.title; style: small; bold: true; maxLines: 2; color: s.breaking ? "#E5484D" : foreground }
+        Text { text: s.title; style: small; bold: true; maxLines: 2; color: s.breaking && (now ?? 0) - s.time < 3 * 3600 ? "#E5484D" : foreground }
         Row {
           gap: 6
           Text { text: s.sources[0].name + (s.n > 1 ? " +${s.n - 1}" : ""); style: label; color: accent; maxLines: 1; weight: 1 }
@@ -146,7 +149,8 @@ app "Haberler" {
         Etiket { k: s.cat; label: (ust[s.cat] ?? s.cat) + (s.auto ? "*" : "") }
         if s.region == "dunya" { Text { text: "· DÜNYA"; style: label; color: muted } }
         Spacer { weight: 1 }
-        if s.breaking { Text { text: "SON DAKİKA"; style: label; bold: true; color: "#E5484D" } }
+        // Son dakika rozeti yalnız ilk 3 saat; sonra haber sıradan görünür
+        if s.breaking && (now ?? 0) - s.time < 3 * 3600 { Text { text: "SON DAKİKA"; style: label; bold: true; color: "#E5484D" } }
         Zaman { t: s.time; now: now }
       }
       Text { text: s.title; fontSize: big ? 19 : 15; bold: true; maxLines: 3 }

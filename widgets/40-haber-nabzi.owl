@@ -1,5 +1,5 @@
 widget "Haber nabzı" {
-  meta { description: "Türk ve dünya gündeminden son gelişmeler; sabah bülteni ve gün içi bildirimleri tetikler. Dokununca Haberler uygulaması açılır."; version: "1.1"; owl: 24 }
+  meta { description: "Türk ve dünya gündeminden son gelişmeler; sabah bülteni ve gün içi bildirimleri tetikler. Dokununca Haberler uygulaması açılır."; version: "1.2"; owl: 24 }
   page: 1
   order: 20
   size: 6x2
@@ -16,26 +16,35 @@ widget "Haber nabzı" {
   state nextCheck = 0 persist
   state nextMorning = 0 persist
   state out = null
+  state lastKick = 0
 
   let sabah = ayar.sabah ?? "07:30"
   let iv = (ayar.aralik ?? 30) * 60
   let bildirim = ayar.bildirim ?? true
+  // Dil: ayar.dil "oto" (telefon Türkçeyse Türkçe, değilse İngilizce), "tr" ya da "en"; Haberler ayarlarından seçilir
+  let L = (ayar.dil ?? "oto") == "oto" ? (lang() == "tr" ? "tr" : "en") : ayar.dil
+  let tr = L == "tr"
   let app = first((d.apps ?? []).filter(a => a.kind == "owl" && a.name == "Haberler"))
-  let stories = (data.stories ?? []).sortBy(s => -s.time)
-  let hot = stories.filter(s => s.breaking || s.n >= 3).sortBy(s => -s.time)
-  let pool = len(hot) >= 3 ? hot : stories
-  let top = first(stories.filter(s => s.breaking).take(1)) ?? first(pool.sortBy(s => -(s.score ?? 0)).take(1))
+  // Son 12 saat, kutunun dilinde (yeterince yoksa hepsi); önemli olanlar seçilip saate göre dizilir
+  let fresh0 = (data.stories ?? []).filter(s => (now ?? 0) - s.time < 12 * 3600)
+  let dilde = fresh0.filter(s => (s.lang ?? "tr") == L)
+  let stories = (len(dilde) >= 5 ? dilde : fresh0).sortBy(s => -s.time)
+  let breaking = stories.filter(s => s.breaking && (now ?? 0) - s.time < 3 * 3600)
+  let yakin = stories.filter(s => (now ?? 0) - s.time < 6 * 3600)
+  let top = first(breaking.take(1)) ?? first((len(yakin) > 0 ? yakin : stories).sortBy(s => -(s.score ?? 0)).take(1))
+  let topSon = top != null && top.breaking && (now ?? 0) - top.time < 3 * 3600
+  // En yeni 3 haber her zaman listede, kalanı önemlilerden
+  let yeni3 = stories.take(3)
+  let pool = (yeni3 + stories.sortBy(s => -(s.score ?? 0)).filter(s => count(yeni3, y => y.id == s.id) == 0).take(12)).sortBy(s => -s.time)
   let rest = pool.filter(s => top == null || s.id != top.id)
-  let breakingN = count(stories, s => s.breaking && (now ?? 0) - s.time < 6 * 3600)
+  let breakingN = len(breaking)
+  let komut = "setsid -f ~/.local/bin/haber-topla" + (bildirim ? " --notify" : "") + " >/dev/null 2>&1"
 
   // Boyuta göre biçim (dp): şerit, dar, liste, manşet
   let W = tileWidth ?? 360
   let H = tileHeight ?? 130
   let bicim = H < 110 ? "serit" : W < 230 ? "dar" : H >= 250 ? "manset" : "liste"
   let catColor = {gundem: "#E5484D", dunya: "#3B82F6", ekonomi: "#E0A82E", spor: "#30A46C", bilim: "#8E4EC6", saglik: "#12A594", kultur: "#D6409F"}
-  // Dil: ayar.dil "oto" (telefon Türkçeyse Türkçe, değilse İngilizce), "tr" ya da "en"; Haberler ayarlarından seçilir
-  let L = (ayar.dil ?? "oto") == "oto" ? (lang() == "tr" ? "tr" : "en") : ayar.dil
-  let tr = L == "tr"
   let catEn = {gundem: "Top stories", dunya: "World", ekonomi: "Business", spor: "Sports", bilim: "Science & Tech", saglik: "Health", kultur: "Culture & Arts"}
   let catName = tr ? (data.cats ?? {}) : catEn
   let topKaynak = top == null ? "" : top.n > 1 ? (tr ? "${top.n} kaynak" : "${top.n} sources") : top.sources[0].name
@@ -52,9 +61,17 @@ widget "Haber nabzı" {
     nextMorning = t > now ? t : t + 86400
   }
   on iv { nextCheck = now + 60 }
+  // Telefon uyurken ya da Linux kapalıyken kaçan taramayı, kutu ekrana gelince telafi et
+  on now {
+    let eski = data == null || data.updated == null || value - data.updated > iv + 600
+    if eski && value - lastKick > 600 {
+      lastKick = value
+      out = run(komut)
+    }
+  }
 
   at nextCheck {
-    out = run(bildirim ? "setsid -f ~/.local/bin/haber-topla --notify >/dev/null 2>&1" : "setsid -f ~/.local/bin/haber-topla >/dev/null 2>&1")
+    out = run(komut)
     nextCheck = max(nextCheck + iv, (now ?? 0) + 300)
   }
   at nextMorning {
@@ -83,7 +100,7 @@ widget "Haber nabzı" {
       }
       Spacer { weight: 1 }
       Text {
-        text: data == null ? "…" : breakingN > 0 && kisa ? (tr ? "${breakingN} son dk" : "${breakingN} breaking") : kisa ? fmtTime(data.updated, "HH:mm", null, L) : "${fmtTime(data.updated, 'HH:mm', null, L)} · ${len(stories)} ${tr ? 'haber' : 'stories'}"
+        text: data == null ? "…" : breakingN > 0 && kisa ? (tr ? "${breakingN} son dk" : "${breakingN} breaking") : kisa ? fmtTime(data.updated, "HH:mm", null, L) : "${fmtTime(data.updated, 'HH:mm', null, L)} · ${len(data.stories ?? [])} ${tr ? 'haber' : 'stories'}"
         style: label; color: breakingN > 0 && kisa ? "#E5484D" : muted; maxLines: 1
       }
     }
@@ -99,12 +116,12 @@ widget "Haber nabzı" {
     // Tek sıra yükseklik: en önemli haber, kayan yazı gibi
     Row {
       gap: 8; align: center; fill: true
-      Box { width: 4; height: 30; radius: 2; background: top.breaking ? "#E5484D" : catColor[top.cat] ?? accent }
+      Box { width: 4; height: 30; radius: 2; background: topSon ? "#E5484D" : catColor[top.cat] ?? accent }
       Column {
         gap: 0; weight: 1
         Text { text: top.title; style: small; bold: true; maxLines: W < 230 ? 2 : 1 }
         if W >= 230 {
-          Text { text: "${top.breaking ? (tr ? 'SON DAKİKA · ' : 'BREAKING · ') : ''}${topKaynak} · ${fmtTime(top.time, 'HH:mm', null, L)}"; style: label; color: top.breaking ? "#E5484D" : muted; maxLines: 1 }
+          Text { text: "${topSon ? (tr ? 'SON DAKİKA · ' : 'BREAKING · ') : ''}${topKaynak} · ${fmtTime(top.time, 'HH:mm', null, L)}"; style: label; color: topSon ? "#E5484D" : muted; maxLines: 1 }
         }
       }
     }
@@ -113,7 +130,7 @@ widget "Haber nabzı" {
     Column {
       gap: 6
       Ust { kisa: true }
-      Text { text: top.title; style: small; bold: true; maxLines: H < 170 ? max(2, floor((H - 45) / 17)) : 4; color: top.breaking ? "#E5484D" : foreground }
+      Text { text: top.title; style: small; bold: true; maxLines: H < 170 ? max(2, floor((H - 45) / 17)) : 4; color: topSon ? "#E5484D" : foreground }
       for s in rest.take(max(0, floor((H - 115) / 40))) key s.id {
         Row {
           gap: 6
@@ -129,7 +146,7 @@ widget "Haber nabzı" {
       Ust { kisa: false }
       Row {
         gap: 6; align: center
-        Text { text: top.breaking ? (tr ? "SON DAKİKA" : "BREAKING") : upper(catName[top.cat] ?? catName.gundem ?? ""); style: label; bold: true; color: background; background: top.breaking ? "#E5484D" : catColor[top.cat] ?? accent; padding: [6, 2]; radius: 4 * corners }
+        Text { text: topSon ? (tr ? "SON DAKİKA" : "BREAKING") : upper(catName[top.cat] ?? catName.gundem ?? ""); style: label; bold: true; color: background; background: topSon ? "#E5484D" : catColor[top.cat] ?? accent; padding: [6, 2]; radius: 4 * corners }
         Text { text: "${topKaynak} · ${fmtTime(top.time, 'HH:mm', null, L)}"; style: label; color: muted; maxLines: 1 }
       }
       Text { text: top.title; style: body; bold: true; maxLines: 3 }
