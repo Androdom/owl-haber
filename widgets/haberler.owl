@@ -46,8 +46,8 @@ app "Haberler" {
   state dragX = 0
 
   let cats = data.cats ?? {}
-  let ust = {gundem: "GÜNDEM", dunya: "DÜNYA", ekonomi: "EKONOMİ", spor: "SPOR", bilim: "BİLİM-TEKNOLOJİ", saglik: "SAĞLIK", kultur: "KÜLTÜR-SANAT"}
-  let anaKat = ["gundem", "dunya", "ekonomi", "spor", "bilim", "saglik", "kultur"]
+  let ust = {gundem: "GÜNDEM", dunya: "DÜNYA", ekonomi: "EKONOMİ", spor: "SPOR", bilim: "BİLİM-TEKNOLOJİ", saglik: "SAĞLIK", kultur: "KÜLTÜR-SANAT", eglence: "EĞLENCE"}
+  let anaKat = ["gundem", "dunya", "ekonomi", "spor", "bilim", "saglik", "kultur", "eglence"]
   let myCats = data.mycats ?? []
   let catKeys = anaKat + myCats
   let kategoriler = ayar.kategoriler ?? []
@@ -75,7 +75,7 @@ app "Haberler" {
   // Öne çıkanlar uygulamanın dilinde; yetmezse hepsi
   let topDilde = topAll.filter(s => (s.lang ?? "tr") == (tr ? "tr" : "en"))
   let topStories = len(topDilde) >= 3 ? topDilde : topAll
-  let turler = tr ? [["genel", "Genel haber"], ["bilim", "Teknoloji"], ["ekonomi", "Ekonomi"], ["spor", "Spor"]] : [["genel", "General news"], ["bilim", "Technology"], ["ekonomi", "Business"], ["spor", "Sports"]]
+  let turler = tr ? [["genel", "Genel haber"], ["bilim", "Teknoloji"], ["ekonomi", "Ekonomi"], ["spor", "Spor"], ["eglence", "Oyun"]] : [["genel", "General news"], ["bilim", "Technology"], ["ekonomi", "Business"], ["spor", "Sports"], ["eglence", "Games"]]
   let turSec = turler + kategoriler.map(k => [k.key, k.ad])
   let stiller = tr ? [["kart", "Kart"], ["kompakt", "Kompakt"], ["manset", "Manşet"], ["izgara", "Izgara"]] : [["kart", "Card"], ["kompakt", "Compact"], ["manset", "Headline"], ["izgara", "Grid"]]
   // [anahtar, başlık, raydaki kısa ad]
@@ -94,7 +94,7 @@ app "Haberler" {
   component Etiket(k, label) {
     Text {
       text: label; style: label; bold: true
-      color: k == "gundem" ? "#E5484D" : k == "dunya" ? "#3B82F6" : k == "ekonomi" ? "#E0A82E" : k == "spor" ? "#30A46C" : k == "bilim" ? "#8E4EC6" : k == "saglik" ? "#12A594" : "#D6409F"
+      color: k == "gundem" ? "#8B95A7" : k == "dunya" ? "#3B82F6" : k == "ekonomi" ? "#E0A82E" : k == "spor" ? "#30A46C" : k == "bilim" ? "#8E4EC6" : k == "saglik" ? "#12A594" : k == "eglence" ? "#F76B15" : "#D6409F"
     }
   }
 
@@ -109,7 +109,7 @@ app "Haberler" {
       gap: 10; align: top; padding: [4, 8]
       Box {
         width: 4; height: 34; radius: 2
-        background: s.cat == "gundem" ? "#E5484D" : s.cat == "dunya" ? "#3B82F6" : s.cat == "ekonomi" ? "#E0A82E" : s.cat == "spor" ? "#30A46C" : s.cat == "bilim" ? "#8E4EC6" : s.cat == "saglik" ? "#12A594" : "#D6409F"
+        background: s.cat == "gundem" ? "#8B95A7" : s.cat == "dunya" ? "#3B82F6" : s.cat == "ekonomi" ? "#E0A82E" : s.cat == "spor" ? "#30A46C" : s.cat == "bilim" ? "#8E4EC6" : s.cat == "saglik" ? "#12A594" : s.cat == "eglence" ? "#F76B15" : "#D6409F"
       }
       Column {
         gap: 1; weight: 1

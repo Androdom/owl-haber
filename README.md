@@ -24,15 +24,17 @@ taraf Python betikleri. Hesap, anahtar ya da sunucu gerekmez: her şey telefonda
 
 **Haber nabzı kutusu** (`widgets/40-haber-nabzi.owl`)
 - Boyuta göre dört görünüm: tek sıra **şerit**, **dar** sütun, **liste** ve özetli **manşet**.
-- Kategori renkli çizgiler, kaç kaynağın verdiği, yayın saati; dokununca uygulama açılır.
+- Kategori renkli çizgiler (kırmızı yalnız son dakika), kaç kaynağın verdiği, yayın saati; dokununca uygulama açılır.
+- Sığmayan başlık iki satıra iner, kutu sığdığı kadar haberle dolar.
 - Arka plan taramasını ve sabah bültenini tetikler (owl uygulamaları yalnız açıkken çalıştığı için bu kutu gerekir).
 
 **Betikler** (`bin/`)
 - `haber-topla`: 60'tan fazla RSS akışını (TRT Haber, NTV, Sözcü, Habertürk, CNN Türk, Cumhuriyet, BBC Türkçe,
-  DW Türkçe, BBC, Al Jazeera, NYT, Webtekno, Bloomberg HT…) paralel çeker ve `~/.cache/haber/news.json` yazar.
+  DW Türkçe, BBC, Al Jazeera, NYT, Webtekno, Bloomberg HT, Merlin'in Kazanı, IGN, PC Gamer…) paralel çeker ve `~/.cache/haber/news.json` yazar.
   - Aynı olayı veren haberleri IDF ağırlıklı kelime örtüşmesiyle tek hikâyede birleştirir (“N kaynak”).
-  - Kategoriyi akışın kendi etiketi, alan sitesinin türü ya da her taramada öğrenen bir Naive Bayes + sözlük
-    modeliyle bulur.
+  - Kategoriyi önce sitenin verdiğinden alır (haberin RSS `<category>` etiketleri, adresteki bölüm), sonra akışın
+    etiketi, alan sitesinin türü ya da her taramada öğrenen bir Naive Bayes + sözlük modeli.
+  - Kategoriler: Gündem, Dünya, Ekonomi, Spor, Bilim-Teknoloji, Sağlık, Kültür-Sanat, Eğlence (PC, konsol ve mobil oyun).
   - Önemi kaynak sayısı, etki sözcükleri, tazelik ve son dakika işaretiyle puanlar; çekiliş, burç, indirim gibi
     gürültüyü düşürür.
   - Bildirimleri `omalauncher notify` ile gönderir.
@@ -83,7 +85,8 @@ written in owl; Python scripts fetch, merge and classify the news. No account, k
   12 hours to 3 days with a hard 10 MB cap; Turkish / English, automatic by the phone's language or picked by hand.
 - **Tile:** four layouts by size (strip, narrow, list, headline); triggers background scans and the morning briefing.
 - **Scripts:** `haber-topla` pulls 60+ RSS feeds in parallel, merges stories reported by several sources, classifies
-  them with feed labels and a self-learning model, and scores importance; `haber-ayar` and `haber-kaynak` manage
+  them by the site's own category tags and URL section first, then feed labels and a self-learning model
+  (categories include Entertainment: PC, console and mobile games), and scores importance; `haber-ayar` and `haber-kaynak` manage
   settings, sources and categories.
 
 Install with the commands above. Licensed under [MIT](LICENSE).

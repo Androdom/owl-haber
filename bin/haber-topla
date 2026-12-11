@@ -88,6 +88,9 @@ FEEDS = [
     ("Ekonomim", "tr", None, "https://www.ekonomim.com/export/rss"),
     ("Fotomaç", "tr", None, "https://www.fotomac.com.tr/rss/anasayfa.xml"),
     ("A Spor", "tr", None, "https://www.aspor.com.tr/rss/anasayfa.xml"),
+    # Oyun (PC, konsol, mobil)
+    ("Merlin'in Kazanı", "tr", None, "https://www.merlininkazani.com/rss"),
+    ("ShiftDelete", "tr", "eglence", "https://shiftdelete.net/oyun/feed"),
     # Dünya
     ("BBC World", "dunya", "dunya", "https://feeds.bbci.co.uk/news/world/rss.xml"),
     ("Al Jazeera", "dunya", "dunya", "https://www.aljazeera.com/xml/rss/all.xml"),
@@ -99,6 +102,10 @@ FEEDS = [
     ("The Verge", "dunya", None, "https://www.theverge.com/rss/index.xml"),
     ("Ars Technica", "dunya", None, "https://feeds.arstechnica.com/arstechnica/index"),
     ("Engadget", "dunya", None, "https://www.engadget.com/rss.xml"),
+    ("IGN", "dunya", None, "https://feeds.feedburner.com/ign/games-all"),
+    ("PC Gamer", "dunya", None, "https://www.pcgamer.com/rss/"),
+    ("GameSpot", "dunya", None, "https://www.gamespot.com/feeds/news/"),
+    ("Pocket Gamer", "dunya", None, "https://www.pocketgamer.com/news/index.rss"),
 ]
 # Gösterilmez; yalnız algoritma karnesi için editör ölçütü
 OZEL = set()  # elle eklenen kaynak adları
@@ -112,11 +119,14 @@ SOURCE_TYPE = {
     "Ars Technica": "bilim", "Engadget": "bilim",
     "Bloomberg HT": "ekonomi", "Dünya": "ekonomi", "Ekonomim": "ekonomi",
     "Fotomaç": "spor", "A Spor": "spor",
+    "Merlin'in Kazanı": "eglence", "IGN": "eglence", "PC Gamer": "eglence", "GameSpot": "eglence",
+    "Pocket Gamer": "eglence",
 }
-TYPE_NAMES = {"genel": "Genel haber", "bilim": "Teknoloji", "ekonomi": "Ekonomi", "spor": "Spor"}
+TYPE_NAMES = {"genel": "Genel haber", "bilim": "Teknoloji", "ekonomi": "Ekonomi", "spor": "Spor", "eglence": "Oyun"}
 CATS = {
     "gundem": "Gündem", "dunya": "Dünya", "ekonomi": "Ekonomi", "spor": "Spor",
     "bilim": "Bilim-Teknoloji", "saglik": "Sağlık", "kultur": "Kültür-Sanat",
+    "eglence": "Eğlence",
 }
 CAT_KEYS = list(CATS)
 
@@ -196,6 +206,51 @@ def has(f, ws):
     return any(re.search(r"\b" + re.escape(w.strip()) + ("\\b" if w.endswith(" ") else ""), f) for w in ws)
 
 
+# ---------- sitenin kendi kategorisi ----------
+# Haberin RSS <category> etiketleri ve bağlantının ilk klasörü (halktv.com.tr/spor/...) sitenin verdiği
+# kategoridir: bulunursa akışın ve kaynağın türünden önce gelir. Sıra önceliktir: oyun teknolojiden,
+# alan kategorileri gündem/dünyadan önce. Eşleşme bütün sözcükle ("is dunyasi" dünya değildir).
+SITE_CATS = [
+    ("eglence", "oyun, oyunlar, oyun haber, oyun haberleri, oyun dunyasi, game, games, gaming, video games, pc gaming, "
+                "mobil oyun, mobil oyunlar, mobile games, esports, e spor, espor, xbox, xbox series x, playstation, ps5, "
+                "ps4, nintendo, nintendo switch, switch 2, steam, the game awards, konsol, konsol oyunlari"),
+    ("spor", "spor, sport, sports, futbol, football, soccer, basketbol, basketball, voleybol, tenis, tennis, formula 1, "
+             "f1, super lig, spor toto super lig, sampiyonlar ligi, sampiyonlarligi, avrupa ligi, konferans ligi, "
+             "tff birinci lig, galatasaray, fenerbahce, besiktas, trabzonspor, basaksehir, milli takim, olympics, olimpiyat"),
+    ("saglik", "saglik, health, saglikli yasam"),
+    ("kultur", "kultur, sanat, kultur sanat, sinema, film, movies, tv, tv shows, muzik, music, kitap, kitaplar, culture, "
+               "arts, books, entertainment, magazin, tiyatro"),
+    ("ekonomi", "ekonomi, economy, finans, finance, piyasa, piyasalar, business, is dunyasi, sirketler, kuresel ekonomi, "
+                "calisma yasami, borsa, doviz, emlak, enerji"),
+    ("bilim", "teknoloji, teknoloji haberleri, bilim, science, tech, technology, yapay zeka, ai, "
+              "ai artificial intelligence, uzay, space, gadgets, akilli telefon, smartphones, mobil, mobile, yazilim, "
+              "software, internet, notebook, tasinabilir bilgisayar, donanim, hardware, apps, security, siber guvenlik, "
+              "big tech, information technology, biz it"),
+    ("dunya", "dunya, world, international"),
+    ("gundem", "turkiye, gundem, siyaset, politika"),
+]
+SITE_TERMS = [(c, {x.strip() for x in txt.split(",")}) for c, txt in SITE_CATS]
+
+
+def site_cats(tags, link):
+    """Sitenin kendi etiketlerinden ve adres klasöründen kategoriler, öncelik sırasıyla; yoksa []."""
+    cand = [fold(t or "").replace("-", " ").replace("_", " ").replace("&", " ").strip() for t in tags]
+    try:
+        path = [x for x in link.split("://", 1)[1].split("?")[0].split("/")[1:] if x]
+        if len(path) > 1:   # tek parçalı adres klasör değil, haberin kendisi
+            cand.append(fold(path[0]).replace("-", " ").replace("_", " "))
+    except IndexError:
+        pass
+    cand = [" ".join(c.split()) for c in cand if c]
+    return [c for c, terms in SITE_TERMS if any(x in terms for x in cand)]
+
+
+# Teknoloji sitelerinin etiketsiz oyun haberi: başlık açıkça oyunsa Eğlence'ye
+GAME_RE = re.compile(r"\b(oyun|oyunu|oyunun|oyunlar\w*|oyuncular\w*|playstation|ps5|ps6|xbox|nintendo|switch 2|steam|epic games"
+                     r"|game pass|gta|e-?spor\w*|esports?|gaming|video ?games?|gamer|konsol\w*|valorant|fortnite|minecraft"
+                     r"|league of legends|pubg|call of duty|the game awards|dlc|early access|erken eris\w*)\b")
+
+
 # ---------- akış okuma ----------
 def fetch(feed):
     name, region, cat, url = feed
@@ -269,10 +324,12 @@ LEX = {
                "economy inflation stocks market tariff oil price bank",
     "bilim": "teknoloji yapay zeka bilim uzay nasa apple google samsung iphone android yazılım uygulama siber robot "
              "çip işlemci telefon akıllı internet sosyal medya whatsapp instagram meta openai chatgpt claude microsoft "
-             "elektrikli otomobil tesla oyun konsol playstation xbox steam güncelleme bilim insanları araştırmacılar "
+             "elektrikli otomobil tesla güncelleme bilim insanları araştırmacılar "
              "keşif teleskop gezegen evren fosil iklim technology ai software space science",
     "saglik": "sağlık hastalık tedavi ilaç aşı virüs salgın kanser kalp diyabet obezite beslenme doktor uzmanı "
               "hastane bağışıklık vitamin uyku stres grip enfeksiyon bakteri ameliyat health disease vaccine",
+    "eglence": "oyun oyunu oyunlar konsol playstation ps5 xbox nintendo steam espor gamer gaming game games "
+               "fortnite minecraft valorant gta dlc pc oyunu mobil oyun",
     "kultur": "sinema film dizi konser müzik albüm şarkı sergi kitap roman yazar tiyatro festival sanatçı oyuncu edebiyat "
               "ödül müze opera bale yönetmen vizyon gişe şair resim heykel",
     "dunya": "abd rusya ukrayna israil gazze filistin iran çin avrupa birliği ab nato bm trump putin zelenski almanya "
@@ -294,7 +351,7 @@ for _c, _s in LEX.items():
             _p = tuple(toks(_w))
             if _p:
                 PHRASE_INDEX[_p[0]].append((_p, _c))
-RSS_TAGS = (("spor", ["spor"]), ("ekonomi", ["ekonomi", "finans"]), ("bilim", ["teknoloji", "bilim"]),
+RSS_TAGS = (("eglence", ["oyun", "game"]), ("spor", ["spor"]), ("ekonomi", ["ekonomi", "finans"]), ("bilim", ["teknoloji", "bilim"]),
             ("saglik", ["saglik"]), ("kultur", ["kultur", "sanat", "sinema"]), ("dunya", ["dunya", "world"]))
 LAMBDA, ALPHA, SUM_W = 3.0, 0.5, 1.0
 
@@ -550,7 +607,18 @@ def main():
             title = re.sub(r"^\s*(son dak[iı]ka|SON DAKİKA)\s*[:|!\-–.]*\s*", "", title, flags=re.I)
             if not title:
                 continue
-            label = SOURCE_TYPE.get(name) or (cat if cat in CATS else None)
+            label = (cat if cat in CATS else None) or SOURCE_TYPE.get(name)
+            sc = site_cats(d.get("cats", []), link)
+            # Site oyunla birlikte başka alan da veriyorsa (LOG, Bilge dil modeline "Oyun Haber" diyor) oyun,
+            # başlık ya da özet de oyunsa seçilir
+            if len(sc) > 1 and sc[0] == "eglence" and not GAME_RE.search(fold(title + " " + summary)):
+                sc = sc[1:]
+            site = sc[0] if sc else None
+            # Sitenin verdiği kategori önce gelir; yalnız genel "Türkiye/Gündem" etiketi akışın alanını ezmez
+            if site and not (site == "gundem" and label not in (None, "gundem")):
+                label = site
+            elif label == "bilim" and GAME_RE.search(fold(title)):
+                label = "eglence"
             raw.append({"title": title, "summary": summary, "link": link, "time": t, "label": label,
                         "region0": region, "source": name, "breaking": breaking, "hot": cat == "son",
                         "rsscats": d.get("cats", [])})
@@ -569,7 +637,7 @@ def main():
         if k in byl:
             o = byl[k]
             o["breaking"] |= it["breaking"]; o["hot"] |= it["hot"]
-            if it["label"] and (o["label"] in (None, "gundem")):
+            if it["label"] and (o["label"] in (None, "gundem") or (it["label"] == "eglence" and o["label"] == "bilim")):
                 o["label"] = it["label"]
             if it["region0"] == "dunya":
                 o["region0"] = "dunya"
